@@ -1,4 +1,4 @@
-# INKARIER Backend — Hono Starter
+# INCARRIER Backend — With Hono
 
 Starter repository for the INKARIER Backend using Hono + TypeScript + Node.js.
 
