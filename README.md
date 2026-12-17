@@ -20,14 +20,3 @@ npm test
 npm run dev
 ```
 
-## Dokumentasi Lengkap
-
-| Dokumen | Isi |
-| :--- | :--- |
-| [BE_TESTING_GUIDE_ID.md](BE_TESTING_GUIDE_ID.md) | Panduan pemula menjalankan backend, test otomatis, & tes manual Postman |
-| [DATABASE_SETUP.md](DATABASE_SETUP.md) | Panduan setup PostgreSQL, migration, dan seeder |
-| [API_DOCUMENTATION.md](API_DOCUMENTATION.md) | Daftar lengkap endpoint API v1 (M01–M13) |
-| [AI_ML_INTEGRATION.md](AI_ML_INTEGRATION.md) | Kontrak integrasi Backend ↔ FastAPI AI/ML Service |
-| [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) | Status modul M01–M14 & traceability AC-01..AC-16 |
-| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Rencana & catatan penyelesaian Phase 0–9 |
-| [OPEN_DECISIONS.md](OPEN_DECISIONS.md) | Daftar keputusan produk/psikometrik/legal yang menunggu persetujuan tim |
