@@ -1,7 +1,11 @@
+export type UserRole = "user" | "editor" | "admin";
+
 export type AuthUser = {
-  sub: string;
-  email?: string;
-  roles?: string[];
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  sessionId: string;
 };
 
 export type AppEnv = {
