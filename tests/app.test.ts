@@ -92,7 +92,9 @@ describe("INKARIER Backend — Full End-to-End Integration Suite (AC-01..AC-16)"
   afterAll(async () => {
     if (originalAiBaseUrl !== undefined) process.env.AI_SERVICE_BASE_URL = originalAiBaseUrl;
     if (originalAiKey !== undefined) process.env.AI_SERVICE_API_KEY = originalAiKey;
-    await new Promise<void>((resolve) => mockAiServer.close(() => resolve()));
+    if (mockAiServer?.listening) {
+      await new Promise<void>((resolve) => mockAiServer.close(() => resolve()));
+    }
   });
 
   it("exposes liveness & readiness health checks", async () => {
