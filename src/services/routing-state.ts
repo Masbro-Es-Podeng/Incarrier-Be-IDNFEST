@@ -1,53 +1,51 @@
-import { and, desc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { db, type DbClient } from "../db/client.js";
-import { riasecAttempts } from "../db/schema/riasec.js";
+import { interviewSessions, interviewTargets } from "../db/schema/interview.js";
 import { userProfiles } from "../db/schema/profile.js";
 
-export type RoutingStep = "onboarding" | "riasec" | "preparation" | "dashboard";
+export type RoutingStep = "onboarding" | "dashboard";
 
 export type RoutingState = {
   onboarding_done: boolean;
-  riasec_done: boolean;
-  preparation_done: boolean;
+  has_interview_target: boolean;
+  has_interview_session: boolean;
   next_step: RoutingStep;
 };
 
+/**
+ * Product-aligned routing state for INKARIER (Interview Preparation Platform).
+ * RIASEC assessment and career preparation runs are NO LONGER prerequisites.
+ */
 export async function getRoutingState(
   userId: string,
   client: DbClient = db
 ): Promise<RoutingState> {
-  const [profile] = await client
-    .select({
-      onboardingCompletedAt: userProfiles.onboardingCompletedAt,
-      preparationCompletedAt: userProfiles.preparationCompletedAt
-    })
-    .from(userProfiles)
-    .where(eq(userProfiles.userId, userId))
-    .limit(1);
+  const [profileRows, targetRows, sessionRows] = await Promise.all([
+    client
+      .select({ onboardingCompletedAt: userProfiles.onboardingCompletedAt })
+      .from(userProfiles)
+      .where(eq(userProfiles.userId, userId))
+      .limit(1),
+    client
+      .select({ id: interviewTargets.id })
+      .from(interviewTargets)
+      .where(eq(interviewTargets.userId, userId))
+      .limit(1),
+    client
+      .select({ id: interviewSessions.id })
+      .from(interviewSessions)
+      .where(eq(interviewSessions.userId, userId))
+      .limit(1)
+  ]);
 
-  const [riasec] = await client
-    .select({ id: riasecAttempts.id })
-    .from(riasecAttempts)
-    .where(and(eq(riasecAttempts.userId, userId), eq(riasecAttempts.status, "submitted")))
-    .orderBy(desc(riasecAttempts.submittedAt))
-    .limit(1);
-
-  const onboardingDone = Boolean(profile?.onboardingCompletedAt);
-  const riasecDone = Boolean(riasec);
-  const preparationDone = Boolean(profile?.preparationCompletedAt);
-
-  const nextStep: RoutingStep = !onboardingDone
-    ? "onboarding"
-    : !riasecDone
-      ? "riasec"
-      : !preparationDone
-        ? "preparation"
-        : "dashboard";
+  const onboardingDone = Boolean(profileRows[0]?.onboardingCompletedAt);
+  const hasInterviewTarget = targetRows.length > 0;
+  const hasInterviewSession = sessionRows.length > 0;
 
   return {
     onboarding_done: onboardingDone,
-    riasec_done: riasecDone,
-    preparation_done: preparationDone,
-    next_step: nextStep
+    has_interview_target: hasInterviewTarget,
+    has_interview_session: hasInterviewSession,
+    next_step: onboardingDone ? "dashboard" : "onboarding"
   };
 }

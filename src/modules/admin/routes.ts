@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { desc, eq } from "drizzle-orm";
+import { asc, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../../db/client.js";
 import {
@@ -9,7 +9,7 @@ import {
   rubricVersions
 } from "../../db/schema/governance.js";
 import { questionBank } from "../../db/schema/interview.js";
-import { riasecInstruments } from "../../db/schema/riasec.js";
+import { learningLessons, learningUnits } from "../../db/schema/learning.js";
 import { AppError } from "../../lib/errors.js";
 import { getAuthUser, jsonData, parseJsonBody, parseUuidParam } from "../../lib/http.js";
 import { requireAuth, requireRole } from "../../middleware/auth.js";
@@ -36,7 +36,7 @@ const createQuestionSchema = z
       "situational"
     ]),
     locale: z.string().trim().min(2).max(20).default("id-ID"),
-    rubric_version: z.string().trim().min(1).max(120),
+    rubric_version: z.string().trim().min(1).max(120).default("ai-default"),
     source: z.string().trim().min(1).max(120).default("team_authored")
   })
   .strict();
@@ -54,6 +54,32 @@ const rubricPatchSchema = z
     scoring_enabled: z.boolean().optional(),
     descriptors: z.record(z.string(), z.unknown()).optional(),
     reason: z.string().trim().min(1).max(500).optional()
+  })
+  .strict();
+
+const createLearningUnitSchema = z
+  .object({
+    slug: z.string().trim().min(2).max(120),
+    title: z.string().trim().min(2).max(200),
+    description: z.string().trim().max(2000).nullable().optional(),
+    category: z.string().trim().min(2).max(80).default("interview_fundamentals"),
+    level: z.enum(["beginner", "intermediate", "advanced", "all"]).default("all"),
+    locale: z.string().trim().min(2).max(20).default("id-ID"),
+    order_index: z.number().int().min(1).max(500).default(1),
+    estimated_minutes: z.number().int().min(1).max(600).nullable().optional(),
+    lifecycle_status: z.enum(["draft", "review", "approved", "published", "retired"]).default("published")
+  })
+  .strict();
+
+const createLearningLessonSchema = z
+  .object({
+    slug: z.string().trim().min(2).max(120),
+    title: z.string().trim().min(2).max(200),
+    summary: z.string().trim().max(1000).nullable().optional(),
+    content_markdown: z.string().trim().min(1).max(50000),
+    order_index: z.number().int().min(1).max(500).default(1),
+    estimated_minutes: z.number().int().min(1).max(600).nullable().optional(),
+    lifecycle_status: z.enum(["draft", "review", "approved", "published", "retired"]).default("published")
   })
   .strict();
 
@@ -120,7 +146,6 @@ adminRoutes.patch("/questions/:id/status", async (c) => {
   const id = parseUuidParam(c.req.param("id"), "id");
   const body = await parseJsonBody(c, questionStatusPatchSchema);
 
-  // Least privilege: editors cannot approve/publish/retire directly (Blueprint 12.1)
   if (
     ["approved", "published", "retired"].includes(body.lifecycle_status) &&
     user.role !== "admin"
@@ -178,6 +203,84 @@ adminRoutes.patch("/questions/:id/status", async (c) => {
   return jsonData(c, { question: updated });
 });
 
+adminRoutes.get("/learning/units", async (c) => {
+  const units = await db.select().from(learningUnits).orderBy(asc(learningUnits.orderIndex));
+  return jsonData(c, { units });
+});
+
+adminRoutes.post("/learning/units", async (c) => {
+  const user = getAuthUser(c);
+  const body = await parseJsonBody(c, createLearningUnitSchema);
+
+  const [created] = await db
+    .insert(learningUnits)
+    .values({
+      slug: body.slug,
+      title: body.title,
+      description: body.description ?? null,
+      category: body.category,
+      level: body.level,
+      locale: body.locale,
+      orderIndex: body.order_index,
+      estimatedMinutes: body.estimated_minutes ?? null,
+      lifecycleStatus: body.lifecycle_status
+    })
+    .returning();
+  if (!created) throw new Error("Failed to create learning unit.");
+
+  await writeAuditLog({
+    actorUserId: user.id,
+    actorRole: user.role,
+    action: "admin.learning_unit_created",
+    entityType: "learning_unit",
+    entityId: created.id,
+    requestId: c.get("requestId")
+  });
+
+  return jsonData(c, { unit: created }, 201);
+});
+
+adminRoutes.post("/learning/units/:unitId/lessons", async (c) => {
+  const user = getAuthUser(c);
+  const unitId = parseUuidParam(c.req.param("unitId"), "unitId");
+  const body = await parseJsonBody(c, createLearningLessonSchema);
+
+  const [unit] = await db
+    .select({ id: learningUnits.id })
+    .from(learningUnits)
+    .where(eq(learningUnits.id, unitId))
+    .limit(1);
+  if (!unit) {
+    throw new AppError("LEARNING_UNIT_NOT_FOUND", 404, "Learning unit was not found.");
+  }
+
+  const [created] = await db
+    .insert(learningLessons)
+    .values({
+      unitId,
+      slug: body.slug,
+      title: body.title,
+      summary: body.summary ?? null,
+      contentMarkdown: body.content_markdown,
+      orderIndex: body.order_index,
+      estimatedMinutes: body.estimated_minutes ?? null,
+      lifecycleStatus: body.lifecycle_status
+    })
+    .returning();
+  if (!created) throw new Error("Failed to create learning lesson.");
+
+  await writeAuditLog({
+    actorUserId: user.id,
+    actorRole: user.role,
+    action: "admin.learning_lesson_created",
+    entityType: "learning_lesson",
+    entityId: created.id,
+    requestId: c.get("requestId")
+  });
+
+  return jsonData(c, { lesson: created }, 201);
+});
+
 adminRoutes.get("/rubrics", async (c) => {
   const rows = await db.select().from(rubricVersions).orderBy(desc(rubricVersions.createdAt));
   return jsonData(c, { rubrics: rows });
@@ -233,14 +336,6 @@ adminRoutes.patch("/rubrics/:version", requireRole("admin"), async (c) => {
   });
 
   return jsonData(c, { rubric: updated });
-});
-
-adminRoutes.get("/riasec-instruments", async (c) => {
-  const rows = await db
-    .select()
-    .from(riasecInstruments)
-    .orderBy(desc(riasecInstruments.createdAt));
-  return jsonData(c, { instruments: rows });
 });
 
 adminRoutes.get("/model-manifests", async (c) => {

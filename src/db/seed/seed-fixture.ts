@@ -363,14 +363,14 @@ export async function seedFixtureData() {
     },
     {
       title: "Panduan Dasar Metode STAR untuk Wawancara Kerja",
-      provider: "INKARIER Curated Guide",
-      url: "https://developer.mozilla.org/en-US/docs/Web",
+      provider: "Wikipedia / INKARIER Reference",
+      url: "https://en.wikipedia.org/wiki/Situation,_task,_action,_result",
       format: "article" as const,
       level: "all" as const,
       locale: "id-ID",
       durationMinutes: 15,
       description: "Cara menyusun jawaban wawancara berbasis proyek kuliah, PKL, atau organisasi dengan format STAR.",
-      licenseNote: "INKARIER Internal Fixture",
+      licenseNote: "CC BY-SA 4.0",
       skillSlug: "star-interview-communication",
       careerSlug: "backend-developer"
     }

@@ -158,23 +158,36 @@ consentRoutes.post("/:idOrType/revoke", async (c) => {
   const param = c.req.param("idOrType");
   const now = new Date();
 
-  const [existing] = uuidPattern.test(param)
-    ? await db
-        .select()
-        .from(userConsents)
-        .where(and(eq(userConsents.id, param), eq(userConsents.userId, user.id)))
-        .limit(1)
-    : await db
-        .select()
-        .from(userConsents)
-        .where(
-          and(
-            eq(userConsents.userId, user.id),
-            eq(userConsents.consentType, param as ConsentRow["consentType"]),
-            isNull(userConsents.revokedAt)
-          )
+  let existing: ConsentRow | undefined;
+  if (uuidPattern.test(param)) {
+    const [row] = await db
+      .select()
+      .from(userConsents)
+      .where(and(eq(userConsents.id, param), eq(userConsents.userId, user.id)))
+      .limit(1);
+    existing = row;
+  } else {
+    const parsedType = consentTypeSchema.safeParse(param);
+    if (!parsedType.success) {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        400,
+        `Consent identifier must be a valid UUID or one of: ${consentTypeSchema.options.join(", ")}.`
+      );
+    }
+    const [row] = await db
+      .select()
+      .from(userConsents)
+      .where(
+        and(
+          eq(userConsents.userId, user.id),
+          eq(userConsents.consentType, parsedType.data),
+          isNull(userConsents.revokedAt)
         )
-        .limit(1);
+      )
+      .limit(1);
+    existing = row;
+  }
 
   if (!existing) {
     throw new AppError("CONSENT_NOT_FOUND", 404, "Consent record was not found.");

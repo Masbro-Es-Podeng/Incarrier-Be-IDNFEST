@@ -1,5 +1,5 @@
 import type { DimensionResult, VerifiedEvidenceQuote } from "../db/schema/interview.js";
-import { roundTo } from "../modules/riasec/scorer.js";
+import { roundTo } from "../lib/math.js";
 import type { AiEvidenceExtractionResponse } from "./ai-service.client.js";
 import {
   CANONICAL_DIMENSIONS,

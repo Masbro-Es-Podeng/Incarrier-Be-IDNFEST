@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 /**
  * Standalone Mock HTTP Server for LOCAL / AUTOMATED TESTING ONLY.
  * Strictly separated from production backend code (`src/services/ai-service.client.ts`).
- * Simulates the external FastAPI AI/ML service contract: POST /internal/v1/evidence-extractions.
+ * Simulates the external FastAPI AI/ML service contract for testing.
  */
 export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
   const expectedKey = options.expectedApiKey ?? process.env.AI_SERVICE_API_KEY ?? "test-ai-key";
@@ -15,7 +15,13 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
       return;
     }
 
-    if (req.method !== "POST" || req.url !== "/internal/v1/evidence-extractions") {
+    const supportedPaths = new Set([
+      "/internal/v1/evidence-extractions",
+      "/internal/v1/interview/questions",
+      "/internal/v1/interview/reports"
+    ]);
+
+    if (req.method !== "POST" || !req.url || !supportedPaths.has(req.url)) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { code: "NOT_FOUND", message: "Not found" } }));
       return;
@@ -42,12 +48,65 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
         return;
       }
 
-      const transcript = String(body.transcript ?? "");
       const requestId = String(body.request_id ?? "mock-req");
-      const modelManifestVersion = String(body.model_manifest_version ?? "evidence-model-fixture-v1");
+
+      if (req.url === "/internal/v1/interview/questions") {
+        const total = Math.min(Math.max(Number(body.total_questions ?? 3), 1), 10);
+        const targetRole = String(body.target_role ?? "Kandidat");
+        const questions = Array.from({ length: total }, (_, idx) => ({
+          turn_order: idx + 1,
+          question_text: `[Mock AI Question ${idx + 1}] Ceritakan pengalamanmu yang relevan untuk posisi ${targetRole}.`,
+          question_type: idx === 0 ? "introduction" : "experience",
+          level: "entry",
+          probes: ["Apa peran spesifikmu?", "Apa hasil yang dicapai?"],
+          competency_tags: ["star", "communication"],
+          question_version: "mock-ai-q-v1",
+          is_follow_up: false
+        }));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            request_id: requestId,
+            questions,
+            model_manifest_version: "mock-ai-model-v1",
+            prompt_version: "mock-q-prompt-v1"
+          })
+        );
+        return;
+      }
+
+      if (req.url === "/internal/v1/interview/reports") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            request_id: requestId,
+            overall_score: 82.5,
+            dimension_scores: {
+              SITUATION: 80,
+              TASK: 80,
+              ACTION: 85,
+              RESULT: 85,
+              RELEVANCE: 82,
+              COMMUNICATION_CLARITY: 83
+            },
+            strengths: ["Menjelaskan konteks dan langkah teknis secara terstruktur."],
+            weaknesses: ["Dampak terukur bisa diperkuat pada beberapa jawaban."],
+            improvement_suggestions: ["Sertakan metrik sebelum dan sesudah implementasi."],
+            summary_text: "Kandidat menunjukkan pemahaman teknis dan alur STAR yang baik.",
+            star_analysis: { structure_complete: true },
+            evaluation_version: "ai-eval-v2",
+            model_manifest_version: "mock-ai-model-v1"
+          })
+        );
+        return;
+      }
+
+      const transcript = String(body.transcript ?? "");
+      const modelManifestVersion = String(
+        body.model_manifest_version ?? "evidence-model-fixture-v1"
+      );
 
       if (transcript.includes("[[MOCK_TIMEOUT]]")) {
-        // Hold connection longer than client timeout
         setTimeout(() => {
           if (!res.writableEnded) {
             res.writeHead(504, { "Content-Type": "application/json" });
@@ -123,15 +182,20 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
         return;
       }
 
-      // Extract real sentences/segments from the submitted transcript so quotes are verbatim substrings
       const sentences = transcript
         .split(/(?<=[.!?])\s+/)
         .map((s) => s.trim())
         .filter((s) => s.length >= 10);
 
-      const pick = (idx: number) => sentences[idx] ?? sentences[0] ?? transcript.slice(0, Math.min(40, transcript.length));
+      const pick = (idx: number) =>
+        sentences[idx] ?? sentences[0] ?? transcript.slice(0, Math.min(40, transcript.length));
 
-      const makeFound = (dimension: string, quoteText: string, confidence: number, rationale: string) => {
+      const makeFound = (
+        dimension: string,
+        quoteText: string,
+        confidence: number,
+        rationale: string
+      ) => {
         const start = transcript.indexOf(quoteText);
         return {
           dimension,
@@ -143,6 +207,8 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
           rationale
         };
       };
+
+      const omitScore = transcript.includes("[[MOCK_NO_SCORE]]");
 
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -163,6 +229,22 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
             "Pertahankan alur STAR dan tambahkan dampak terukur bila tersedia."
           ],
           improved_example: null,
+          ...(omitScore
+            ? {}
+            : {
+                overall_score: 84,
+                dimension_scores: {
+                  SITUATION: 85,
+                  TASK: 80,
+                  ACTION: 90,
+                  RESULT: 82,
+                  RELEVANCE: 85,
+                  COMMUNICATION_CLARITY: 82
+                },
+                strengths: ["Langkah teknis spesifik dijelaskan dengan baik."],
+                weaknesses: [],
+                evaluation_version: "ai-eval-v2"
+              }),
           model_manifest_version: modelManifestVersion,
           prompt_version: "mock-prompt-v1"
         })

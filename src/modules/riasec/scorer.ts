@@ -34,10 +34,9 @@ export type RiasecScoringResult = {
   tie_indicators: RiasecTieIndicatorsResult;
 };
 
-export function roundTo(value: number, decimals: number): number {
-  const factor = 10 ** decimals;
-  return Math.round((value + Number.EPSILON) * factor) / factor;
-}
+import { roundTo } from "../../lib/math.js";
+
+export { roundTo };
 
 export function computeRiasecScores(
   items: RiasecItemInput[],

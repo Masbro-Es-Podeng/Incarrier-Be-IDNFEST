@@ -1,11 +1,22 @@
 # INKARIER Backend (`incarrier-be`)
 
-Backend API untuk platform persiapan karier dan latihan wawancara kerja **INKARIER**, dibangun dengan Node.js, TypeScript, Hono, PostgreSQL, Drizzle ORM, dan Better Auth.
+Backend API untuk **INKARIER — AI-Powered Interview Preparation Platform**, dibangun dengan Node.js 22+, TypeScript, Hono, PostgreSQL, Drizzle ORM, Better Auth, dan Zod.
+
+## Tujuan Backend
+
+Backend INKARIER menjadi pusat pengelolaan data, autentikasi, privasi, dan orkestrasi alur latihan wawancara kerja:
+- Autentikasi, otorisasi, dan manajemen akun/profil pengguna (Better Auth).
+- Penyimpanan target pekerjaan dinamis (`interview_targets`) — bebas memilih posisi apa pun, perusahaan (opsional), job description (opsional), level pengalaman, bahasa, dan jenis wawancara.
+- Pengelolaan sesi wawancara, giliran percakapan (`turns`), attempt jawaban, dan transkrip hasil review.
+- Integrasi aman ke layanan AI/ML eksternal (FastAPI) untuk generasi pertanyaan dan evaluasi jawaban.
+- Penyimpanan hasil evaluasi, laporan wawancara, materi pembelajaran persiapan interview, progres nyata, pengaturan aksesibilitas, dan kontrol privasi/consent.
+
+> **Batas Tanggung Jawab:** Backend tidak membuat model AI/ML, tidak menulis prompt AI, dan tidak menghitung skor AI pengganti layanan AI/ML. Frontend menangani UI interview room, kamera/mikrofon, serta tampilan avatar Rina.
 
 ## Prasyarat
 
 - Node.js 22+
-- PostgreSQL
+- PostgreSQL 15+
 
 ## Cara Menjalankan (Windows PowerShell)
 
@@ -19,14 +30,11 @@ Copy-Item .env.example .env
 # 3. Jalankan migrasi database
 npm run db:migrate
 
-# 4. Isi data awal (fixture untuk development/testing)
-npm run db:seed:fixture
-
-# 5. Jalankan server development (default: http://localhost:3000)
+# 4. Jalankan server development (default: http://localhost:3000)
 npm run dev
 ```
 
-Untuk mencoba alur evaluasi wawancara secara lokal tanpa service AI/ML eksternal, jalankan mock AI server di terminal terpisah:
+Alur produk berjalan **tanpa ketergantungan seeder/dummy data** di runtime. Untuk pengujian lokal tanpa service FastAPI AI/ML eksternal, jalankan mock AI server di terminal terpisah:
 
 ```powershell
 npm run mock:ai
@@ -38,22 +46,40 @@ npm run mock:ai
 - Readiness: `GET http://localhost:3000/health/ready`
 - API v1: `GET http://localhost:3000/api/v1`
 
+## Struktur Folder `src/`
+
+- `src/app.ts` — Inisialisasi Hono, CORS, secure headers, rate limit, error handler, dan routing `/api/v1`.
+- `src/config/` — Konfigurasi environment (`env.ts`) dan Better Auth (`auth.ts`).
+- `src/db/` — Koneksi PostgreSQL (`client.ts`), migrator (`migrate.ts`), schema Drizzle (`schema/`), dan migrasi SQL (`migrations/`).
+- `src/middleware/` — `auth.ts`, `guards.ts`, `rate-limit.ts`, `request-id.ts`.
+- `src/modules/`:
+  - `identity/` — `/me`, `/profile`, `/onboarding`
+  - `interview-targets/` — `/interview-targets` (target posisi dinamis)
+  - `interview/` — `/interview/sessions`, turns, attempts, transcript, submit & retry evaluasi
+  - `reports/` — `/reports`, `/reports/:id`, `/interview/sessions/:id/report`
+  - `learning/` — `/learning/units`, `/learning/lessons`, `/learning/progress`, `/learning-resources`
+  - `progress/` — `/progress`, `/progress/summary`, `/dashboard`, `/progress/interviews`, `/progress/learning`, `/progress/activity`
+  - `settings/` — `/settings`
+  - `consent/` — `/consents`
+  - `privacy/` — `/privacy`, `/privacy/export`, delete session, delete account
+  - `admin/` — `/admin/*` (governance konten, rubrik, manifest, unit belajar, audit log)
+- `src/services/` — `ai-service.client.ts`, `evidence-verifier.ts`, `idempotency.ts`, `audit.ts`, `activity.ts`, `routing-state.ts`, `mailer.ts`.
+
 ## Perintah Penting
 
 - `npm run dev` — Jalankan server development (`http://localhost:3000`)
 - `npm run build` — Build TypeScript ke `dist/`
 - `npm start` — Jalankan server produksi dari `dist/`
-- `npm run typecheck` — Cek tipe TypeScript
-- `npm test` — Jalankan semua test (membutuhkan PostgreSQL aktif)
+- `npm run typecheck` — Cek tipe TypeScript (`tsc --noEmit`)
+- `npm test` — Jalankan unit & integration tests (membutuhkan PostgreSQL aktif)
+- `npm run db:generate` — Generate migration Drizzle baru
 - `npm run db:migrate` — Jalankan migrasi database
-- `npm run db:seed` — Seed data master minimal (tanpa fixture)
-- `npm run db:seed:fixture` — Seed data fixture untuk development & test
 - `npm run mock:ai` — Jalankan mock AI service lokal (`http://localhost:8000`)
 
 ## Dokumentasi Lengkap
 
 - Daftar endpoint API: [`docs/API_DOCUMENTATION.md`](./docs/API_DOCUMENTATION.md)
-- Panduan setup & testing Postman: [`docs/BE_TESTING_GUIDE_ID.md`](./docs/BE_TESTING_GUIDE_ID.md)
-- Setup PostgreSQL: [`docs/DATABASE_SETUP.md`](./docs/DATABASE_SETUP.md)
 - Kontrak integrasi AI/ML: [`docs/AI_ML_INTEGRATION.md`](./docs/AI_ML_INTEGRATION.md)
 - Kontrak integrasi Frontend: [`docs/FE_INTEGRATION_CONTRACT.md`](./docs/FE_INTEGRATION_CONTRACT.md)
+- Setup PostgreSQL: [`docs/DATABASE_SETUP.md`](./docs/DATABASE_SETUP.md)
+- Panduan testing Postman: [`docs/BE_TESTING_GUIDE_ID.md`](./docs/BE_TESTING_GUIDE_ID.md)

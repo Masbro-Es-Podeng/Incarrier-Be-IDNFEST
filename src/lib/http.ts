@@ -51,6 +51,30 @@ export async function parseJsonBody<T extends z.ZodTypeAny>(
   return validateWithSchema(schema, body);
 }
 
+export async function parseOptionalJsonBody<T extends z.ZodTypeAny>(
+  c: Context<AppEnv>,
+  schema: T
+): Promise<z.infer<T> | undefined> {
+  const contentType = c.req.header("content-type") ?? "";
+  if (!contentType.includes("application/json")) return undefined;
+
+  let raw: string;
+  try {
+    raw = await c.req.text();
+  } catch {
+    throw new AppError("VALIDATION_ERROR", 400, "Failed to read request body.");
+  }
+  if (raw.trim().length === 0) return undefined;
+
+  let body: unknown;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new AppError("VALIDATION_ERROR", 400, "Request body must be valid JSON.");
+  }
+  return validateWithSchema(schema, body);
+}
+
 export function validateWithSchema<T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> {
   const result = schema.safeParse(input);
   if (!result.success) {

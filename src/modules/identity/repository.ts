@@ -21,6 +21,11 @@ export type ProfilePatchDb = {
   userCategory?: (typeof userCategoryEnum.enumValues)[number] | null;
   experienceLevel?: (typeof experienceLevelEnum.enumValues)[number] | null;
   educationContext?: string | null;
+  major?: string | null;
+  workExperience?: string | null;
+  organizationExperience?: string | null;
+  projectExperience?: string | null;
+  highlightedSkills?: string[];
   fieldOfInterest?: string[];
   targetRole?: string | null;
   careerGoals?: string | null;
@@ -47,6 +52,11 @@ export async function upsertProfile(
         userCategory: patch.userCategory ?? null,
         experienceLevel: patch.experienceLevel ?? null,
         educationContext: patch.educationContext ?? null,
+        major: patch.major ?? null,
+        workExperience: patch.workExperience ?? null,
+        organizationExperience: patch.organizationExperience ?? null,
+        projectExperience: patch.projectExperience ?? null,
+        highlightedSkills: patch.highlightedSkills ?? [],
         fieldOfInterest: patch.fieldOfInterest ?? [],
         targetRole: patch.targetRole ?? null,
         careerGoals: patch.careerGoals ?? null,
@@ -66,6 +76,13 @@ export async function upsertProfile(
   if (patch.userCategory !== undefined) update.userCategory = patch.userCategory;
   if (patch.experienceLevel !== undefined) update.experienceLevel = patch.experienceLevel;
   if (patch.educationContext !== undefined) update.educationContext = patch.educationContext;
+  if (patch.major !== undefined) update.major = patch.major;
+  if (patch.workExperience !== undefined) update.workExperience = patch.workExperience;
+  if (patch.organizationExperience !== undefined) {
+    update.organizationExperience = patch.organizationExperience;
+  }
+  if (patch.projectExperience !== undefined) update.projectExperience = patch.projectExperience;
+  if (patch.highlightedSkills !== undefined) update.highlightedSkills = patch.highlightedSkills;
   if (patch.fieldOfInterest !== undefined) update.fieldOfInterest = patch.fieldOfInterest;
   if (patch.targetRole !== undefined) update.targetRole = patch.targetRole;
   if (patch.careerGoals !== undefined) update.careerGoals = patch.careerGoals;

@@ -1,4 +1,4 @@
-import { roundTo } from "../riasec/scorer.js";
+import { roundTo } from "../../lib/math.js";
 
 export const RECOMMENDATION_ALGORITHM_VERSION = "rec-v1";
 

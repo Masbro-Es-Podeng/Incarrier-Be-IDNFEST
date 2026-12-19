@@ -12,7 +12,7 @@ const levelWeight: Record<LogLevel, number> = {
 
 // Any key containing one of these fragments is redacted before logging.
 const SENSITIVE_KEY_PATTERN =
-  /transcript|password|token|cookie|authorization|secret|api_?key|email|quote|stt_?confidence|verification/i;
+  /transcript|password|token|cookie|authorization|secret|api_?key|email|quote|stt_?confidence|verification|job_?description/i;
 
 function redactValue(value: unknown, depth: number): unknown {
   if (value === null || value === undefined) return value;

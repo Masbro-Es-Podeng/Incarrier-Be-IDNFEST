@@ -109,17 +109,42 @@ export const questionLevelEnum = pgEnum("question_level", [
 
 export const interviewModalityEnum = pgEnum("interview_modality", ["voice", "text"]);
 
+export const interviewTypeEnum = pgEnum("interview_type", [
+  "general",
+  "hr",
+  "behavioral",
+  "technical",
+  "case_study",
+  "mixed"
+]);
+
+export const interviewSpeakerEnum = pgEnum("interview_speaker", [
+  "interviewer",
+  "candidate",
+  "system"
+]);
+
 export const interviewSessionStatusEnum = pgEnum("interview_session_status", [
   "created",
   "in_progress",
   "paused",
-  "completed"
+  "completed",
+  "cancelled",
+  "failed"
 ]);
 
 export const interviewTurnStatusEnum = pgEnum("interview_turn_status", [
   "pending",
   "evaluating",
-  "evaluated"
+  "evaluated",
+  "failed"
+]);
+
+export const reportStatusEnum = pgEnum("report_status", [
+  "pending",
+  "processing",
+  "completed",
+  "failed"
 ]);
 
 export const attemptStatusEnum = pgEnum("attempt_status", [
