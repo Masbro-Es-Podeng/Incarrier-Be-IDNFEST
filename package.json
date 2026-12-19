@@ -1,6 +1,6 @@
 {
   "name": "inkarier-backend-hono",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,17 +11,29 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx src/db/migrate.ts",
+    "db:seed": "tsx src/db/seed/seed.ts",
+    "db:seed:fixture": "tsx src/db/seed/seed-fixture.ts",
+    "admin:promote": "tsx src/db/seed/promote-admin.ts",
+    "mock:ai": "tsx tests/mock-ai-server.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.19.0",
+    "better-auth": "^1.7.30",
+    "dotenv": "^16.6.1",
+    "drizzle-orm": "^0.45.4",
     "hono": "^4.9.0",
     "jose": "^6.1.0",
-    "zod": "^3.25.0",
-    "dotenv": "^16.6.1"
+    "pg": "^8.23.1",
+    "zod": "^3.25.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11",
     "tsx": "^4.20.0",
     "typescript": "^5.8.0",
     "vitest": "^3.2.0"

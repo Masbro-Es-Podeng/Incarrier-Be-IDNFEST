@@ -1,6 +1,4 @@
 export { default } from "./app.js";
-export { evaluateWithAiService, AiServiceError } from "./clients/ai-service.client.js";
-export type {
-  AiEvaluationRequest,
-  AiEvaluationResponse
-} from "./schemas/ai-evaluation.js";
+export { default as app } from "./app.js";
+export { AppError } from "./lib/errors.js";
+export { evaluateEvidenceWithAi, AiServiceError } from "./services/ai-service.client.js";
