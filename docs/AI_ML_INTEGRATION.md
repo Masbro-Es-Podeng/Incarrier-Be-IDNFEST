@@ -72,7 +72,7 @@ AI_SERVICE_RETRY_BASE_DELAY_MS=250
 ```
 
 ### Aturan Wajib untuk Tim AI/ML
-1. **Jangan menentukan `overall_score` final.** Backend yang menghitung skor final secara deterministik.
+1. **Jangan menentukan `overall_score` final dan jangan menambah field di luar schema.** Backend memvalidasi response dengan Zod `.strict()` (lihat spesifikasi mesin [`ai-service.openapi.yaml`](./ai-service.openapi.yaml)), sehingga field tambahan apa pun akan ditolak sebagai `AI_SERVICE_INVALID_RESPONSE`.
 2. **Setiap `quote` untuk status `EVIDENCE_FOUND` wajib merupakan substring persis** dari `transcript` yang dikirim. Backend akan menolak otomatis setiap quote yang tidak ditemukan di transkrip.
 3. **Nilai `status` per dimensi hanya boleh:** `EVIDENCE_FOUND`, `NOT_MENTIONED`, `AMBIGUOUS`, `NOT_APPLICABLE`.
 4. **Nilai `extraction_status` hanya boleh:** `COMPLETED`, `INSUFFICIENT_EVIDENCE`, `PARTIAL`.
