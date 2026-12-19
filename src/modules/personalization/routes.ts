@@ -1,6 +1,12 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { getAuthUser, getIdempotencyKey, jsonData, parseUuidParam } from "../../lib/http.js";
+import {
+  getAuthUser,
+  getIdempotencyKey,
+  jsonData,
+  parseOptionalJsonBody,
+  parseUuidParam
+} from "../../lib/http.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { requireStage } from "../../middleware/guards.js";
 import type { AppEnv } from "../../types/app.js";
@@ -20,21 +26,13 @@ const prepareBodySchema = z
   .strict();
 
 export const personalizationRoutes = new Hono<AppEnv>();
-personalizationRoutes.use("*", requireAuth, requireStage("riasec"));
+personalizationRoutes.use("*", requireAuth, requireStage("onboarding"));
 
 personalizationRoutes.post("/prepare", async (c) => {
   const user = getAuthUser(c);
   const idempotencyKey = getIdempotencyKey(c, false);
 
-  let body: z.infer<typeof prepareBodySchema> = {};
-  const contentType = c.req.header("content-type") ?? "";
-  if (contentType.includes("application/json")) {
-    const raw = await c.req.text();
-    if (raw.trim().length > 0) {
-      const parsed = prepareBodySchema.safeParse(JSON.parse(raw));
-      if (parsed.success) body = parsed.data;
-    }
-  }
+  const body = (await parseOptionalJsonBody(c, prepareBodySchema)) ?? {};
 
   const result = await startOrReusePreparation(user.id, {
     idempotencyKey,

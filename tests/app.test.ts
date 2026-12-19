@@ -1,8 +1,10 @@
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import app from "../src/app.js";
-import { seedFixtureData } from "../src/db/seed/seed-fixture.js";
+import { db } from "../src/db/client.js";
+import { user as userTable } from "../src/db/schema/auth.js";
 import { createMockAiServer } from "./mock-ai-server.js";
 
 const MOCK_AI_KEY = "test-integration-ai-key";
@@ -57,26 +59,26 @@ async function registerUser(email: string, name: string, password = "Password123
   return { token, user: res.json.user as { id: string; email: string; name: string } };
 }
 
-describe("INKARIER Backend — Full End-to-End Integration Suite (AC-01..AC-16)", () => {
+describe("INKARIER Backend — Interview Preparation Platform Integration Suite", () => {
   const suffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
   const userAEmail = `usera-${suffix}@example.com`;
   const userBEmail = `userb-${suffix}@example.com`;
+  const adminEmail = `admin-${suffix}@example.com`;
 
   let tokenA = "";
   let tokenB = "";
-  let prepRunId = "";
-  let session3Id = "";
-  let session5Id = "";
-  let firstTurnId = "";
-  let firstAttemptId = "";
-  let firstSkillId = "";
-  let firstRoadmapItemId = "";
-  let firstResourceId = "";
-  let firstRecId = "";
+  let tokenAdmin = "";
+  let targetId = "";
+  let deferredSessionId = "";
+  let aiSessionId = "";
+  let turn1Id = "";
+  let turn2Id = "";
+  let turn3Id = "";
+  let attempt1Id = "";
+  let unitId = "";
+  let lessonId = "";
 
   beforeAll(async () => {
-    await seedFixtureData();
-
     originalAiBaseUrl = process.env.AI_SERVICE_BASE_URL;
     originalAiKey = process.env.AI_SERVICE_API_KEY;
 
@@ -97,7 +99,7 @@ describe("INKARIER Backend — Full End-to-End Integration Suite (AC-01..AC-16)"
     }
   });
 
-  it("exposes liveness & readiness health checks", async () => {
+  it("exposes liveness, readiness, and unmounted legacy routes", async () => {
     const live = await req("/health/live");
     expect(live.status).toBe(200);
     expect(live.json.status).toBe("ok");
@@ -107,481 +109,449 @@ describe("INKARIER Backend — Full End-to-End Integration Suite (AC-01..AC-16)"
     expect(ready.json.status).toBe("ready");
   });
 
-  it("AC-01: protects private routes and supports register + login + routing state", async () => {
-    const unauth = await req("/api/v1/me");
-    expect(unauth.status).toBe(401);
+  it("handles authentication, profile, onboarding, consents, and truthful empty states", async () => {
+    expect((await req("/api/v1/me")).status).toBe(401);
 
-    const regA = await registerUser(userAEmail, "Azka Tester");
+    const regA = await registerUser(userAEmail, "Azka Interviewee");
     tokenA = regA.token;
 
     const regB = await registerUser(userBEmail, "User B Isolation");
     tokenB = regB.token;
 
-    const login = await req("/api/auth/sign-in/email", {
-      method: "POST",
-      body: { email: userAEmail, password: "Password123!" }
-    });
-    expect(login.status).toBe(200);
+    const regAdmin = await registerUser(adminEmail, "Admin Content");
+    tokenAdmin = regAdmin.token;
+    await db.update(userTable).set({ role: "admin" }).where(eq(userTable.email, adminEmail));
 
     const me = await req("/api/v1/me", { token: tokenA });
     expect(me.status).toBe(200);
-    const data = me.json.data as Record<string, unknown>;
-    expect(data.email).toBe(userAEmail);
-    expect((data.routing as Record<string, unknown>).next_step).toBe("onboarding");
+    const routing = (me.json.data as { routing: Record<string, unknown> }).routing;
+    expect(routing.next_step).toBe("onboarding");
+    expect(routing.riasec_done).toBeUndefined();
 
-    // Admin route must be forbidden for normal user
-    const adminCheck = await req("/api/v1/admin/questions", { token: tokenA });
-    expect(adminCheck.status).toBe(403);
-  });
+    // Legacy career/RIASEC/roadmap routes must no longer be exposed on /api/v1
+    expect((await req("/api/v1/assessments/riasec", { token: tokenA })).status).toBe(404);
+    expect((await req("/api/v1/career-recommendations", { token: tokenA })).status).toBe(404);
+    expect((await req("/api/v1/roadmap", { token: tokenA })).status).toBe(404);
 
-  it("M02: completes onboarding and manages separated consents", async () => {
+    // Empty state before any sessions or targets
+    const dashEmpty = await req("/api/v1/dashboard", { token: tokenA });
+    expect(dashEmpty.status).toBe(200);
+    expect((dashEmpty.json.data as { is_empty_state: boolean }).is_empty_state).toBe(true);
+    expect(
+      ((dashEmpty.json.data as { interview_stats: { total_sessions: number } }).interview_stats)
+        .total_sessions
+    ).toBe(0);
+
+    const reportsEmpty = await req("/api/v1/reports", { token: tokenA });
+    expect(reportsEmpty.status).toBe(200);
+    expect((reportsEmpty.json.data as { total: number }).total).toBe(0);
+
+    // Complete onboarding without career_goals or RIASEC requirement
     const onboard = await req("/api/v1/onboarding", {
       method: "PATCH",
       token: tokenA,
       body: {
         user_category: "fresh_graduate",
         experience_level: "beginner",
-        education_context: "S1 Informatika",
-        field_of_interest: ["backend", "api"],
-        target_role: "Backend Developer",
-        career_goals: "Menjadi Backend Developer yang handal",
+        education_context: "S1 Teknik Informatika",
+        major: "Teknik Informatika",
+        project_experience: "Membangun sistem backend dengan TypeScript dan PostgreSQL",
+        highlighted_skills: ["TypeScript", "PostgreSQL", "REST API"],
         complete: true
       }
     });
     expect(onboard.status).toBe(200);
+    expect(
+      ((onboard.json.data as { routing: { next_step: string } }).routing).next_step
+    ).toBe("dashboard");
 
+    // Consents + invalid enum validation (must return 400, not 500)
     const grantMic = await req("/api/v1/consents", {
       method: "POST",
       token: tokenA,
       body: { consent_type: "microphone", granted: true, policy_version: "v1" }
     });
     expect(grantMic.status).toBe(201);
-    const consentId = ((grantMic.json.data as Record<string, unknown>).consent as Record<string, unknown>).id as string;
 
-    const revokeMic = await req(`/api/v1/consents/${consentId}/revoke`, {
+    const invalidRevoke = await req("/api/v1/consents/not_a_consent_type/revoke", {
+      method: "POST",
+      token: tokenA
+    });
+    expect(invalidRevoke.status).toBe(400);
+
+    const revokeMic = await req("/api/v1/consents/microphone/revoke", {
       method: "POST",
       token: tokenA
     });
     expect(revokeMic.status).toBe(200);
   });
 
-  it("AC-02 & AC-03: RIASEC autosave, resume, deterministic scoring, exploratory label & retake", async () => {
-    const instRes = await req("/api/v1/assessments/riasec", { token: tokenA });
-    expect(instRes.status).toBe(200);
-    const instData = instRes.json.data as {
-      instrument: { version: string; exploratory: boolean };
-      items: Array<{ id: string; dimension: string }>;
-    };
-    expect(instData.instrument.exploratory).toBe(true);
-    expect(instData.items).toHaveLength(18);
-
-    // Autosave partial answers
-    const partialAnswers: Record<string, number> = {};
-    for (const item of instData.items.slice(0, 6)) {
-      partialAnswers[item.id] = 4;
-    }
-    const draftSave = await req("/api/v1/assessments/riasec/draft", {
-      method: "PUT",
-      token: tokenA,
-      body: { instrument_version: instData.instrument.version, answers: partialAnswers }
-    });
-    expect(draftSave.status).toBe(200);
-    expect((draftSave.json.data as Record<string, unknown>).answered_count).toBe(6);
-
-    // Resume draft
-    const draftResume = await req("/api/v1/assessments/riasec/draft", { token: tokenA });
-    expect(draftResume.status).toBe(200);
-    expect((draftResume.json.data as Record<string, unknown>).answered_count).toBe(6);
-
-    // Submit all 18 answers
-    const fullAnswers: Record<string, number> = {};
-    for (const item of instData.items) {
-      fullAnswers[item.id] = item.dimension === "I" ? 5 : item.dimension === "R" ? 4 : 3;
-    }
-    const submitRes = await req("/api/v1/assessments/riasec/submit", {
-      method: "POST",
-      token: tokenA,
-      body: { instrument_version: instData.instrument.version, answers: fullAnswers }
-    });
-    expect(submitRes.status).toBe(201);
-    const submitData = submitRes.json.data as Record<string, unknown>;
-    expect(submitData.exploratory).toBe(true);
-    expect(typeof submitData.top_code).toBe("string");
-
-    // Retake creates a new draft without erasing submitted attempt
-    const retakeRes = await req("/api/v1/assessments/riasec/retake", {
-      method: "POST",
-      token: tokenA
-    });
-    expect(retakeRes.status).toBe(201);
-
-    const attemptsRes = await req("/api/v1/assessments/riasec/attempts", { token: tokenA });
-    expect(attemptsRes.status).toBe(200);
-    expect(((attemptsRes.json.data as Record<string, unknown>).attempts as unknown[]).length).toBeGreaterThanOrEqual(2);
-  });
-
-  it("AC-15 & AC-16: Personalization failure + retry + cache reuse + truthful empty dashboard", async () => {
-    const failedPrep = await req("/api/v1/personalization/prepare", {
-      method: "POST",
-      token: tokenA,
-      body: { simulate_fail_step: "recommendation_setup" }
-    });
-    expect(failedPrep.status).toBe(201);
-    const failedData = failedPrep.json.data as { id: string; status: string };
-    expect(failedData.status).toBe("failed");
-    prepRunId = failedData.id;
-
-    const retried = await req(`/api/v1/personalization/preparation/${prepRunId}/retry`, {
-      method: "POST",
-      token: tokenA
-    });
-    expect(retried.status).toBe(200);
-    expect((retried.json.data as Record<string, unknown>).status).toBe("completed");
-
-    // Second call with unchanged context reuses cached completed run
-    const cached = await req("/api/v1/personalization/prepare", {
-      method: "POST",
-      token: tokenA
-    });
-    expect(cached.status).toBe(200);
-    expect((cached.json.data as Record<string, unknown>).cached).toBe(true);
-
-    // Dashboard shows truthful zero interview/skill stats
-    const dash = await req("/api/v1/dashboard", { token: tokenA });
-    expect(dash.status).toBe(200);
-    const dashData = dash.json.data as Record<string, unknown>;
-    expect((dashData.interview_summary as Record<string, unknown>).total_sessions).toBe(0);
-  });
-
-  it("AC-04 & M05-M07: Career catalog, recommendations, compare, hide, skills (unknown != 0), roadmap, learning hub", async () => {
-    const careers = await req("/api/v1/careers", { token: tokenA });
-    expect(careers.status).toBe(200);
-
-    const detail = await req("/api/v1/careers/backend-developer", { token: tokenA });
-    expect(detail.status).toBe(200);
-    expect((detail.json.data as Record<string, unknown>).provenance).toBeDefined();
-
-    const compare = await req("/api/v1/careers/compare", {
-      method: "POST",
-      token: tokenA,
-      body: { slugs: ["backend-developer", "frontend-developer"] }
-    });
-    expect(compare.status).toBe(200);
-
-    const recs = await req("/api/v1/career-recommendations", { token: tokenA });
-    expect(recs.status).toBe(200);
-    const recList = (recs.json.data as { recommendations: Array<{ id: string }> }).recommendations;
-    expect(recList.length).toBeGreaterThan(0);
-    firstRecId = recList[0]!.id;
-
-    const hide = await req(`/api/v1/career-recommendations/${firstRecId}/hide`, {
-      method: "POST",
-      token: tokenA
-    });
-    expect(hide.status).toBe(200);
-
-    const setTargets = await req("/api/v1/profile/target-careers", {
-      method: "PUT",
-      token: tokenA,
-      body: { career_slugs: ["backend-developer"], primary_slug: "backend-developer" }
-    });
-    expect(setTargets.status).toBe(200);
-
-    // Skill profile: untracked skills must be status="unknown" and self_rating=null (not 0)
-    const skillProf = await req("/api/v1/skill-profile", { token: tokenA });
-    expect(skillProf.status).toBe(200);
-    const skillItems = (skillProf.json.data as { skills: Array<{ skill_id: string; status: string; self_rating: number | null }> }).skills;
-    expect(skillItems.length).toBeGreaterThan(0);
-    expect(skillItems[0]!.status).toBe("unknown");
-    expect(skillItems[0]!.self_rating).toBeNull();
-    firstSkillId = skillItems[0]!.skill_id;
-
-    const patchSkill = await req(`/api/v1/skills/${firstSkillId}/progress`, {
-      method: "PATCH",
-      token: tokenA,
-      body: { status: "learning", self_rating: 3, evidence_note: "Sudah membuat REST API di proyek kuliah." }
-    });
-    expect(patchSkill.status).toBe(200);
-
-    const addEvidence = await req(`/api/v1/skills/${firstSkillId}/evidence`, {
+  it("supports dynamic user-defined interview targets (no career_catalog restriction)", async () => {
+    const created = await req("/api/v1/interview-targets", {
       method: "POST",
       token: tokenA,
       body: {
-        evidence_type: "project",
-        title: "API Tugas Akhir",
-        description: "Membangun 10 endpoint REST API dengan Hono dan PostgreSQL."
+        target_role: "Digital Marketing Specialist",
+        company_name: "PT Nusantara Kreatif",
+        job_description: "Mengelola kampanye media sosial, SEO, dan analisis konversi.",
+        experience_level: "beginner",
+        interview_language: "id-ID",
+        interview_type: "behavioral",
+        additional_context: "Fokus pada pengalaman organisasi kampus",
+        is_default: true
       }
     });
-    expect(addEvidence.status).toBe(201);
+    expect(created.status).toBe(201);
+    targetId = (created.json.data as { target: { id: string } }).target.id;
 
-    // Roadmap
-    const roadmap = await req("/api/v1/roadmap", { token: tokenA });
-    expect(roadmap.status).toBe(200);
-    const roadmapItemsList = (roadmap.json.data as { items: Array<{ id: string }> }).items;
-    expect(roadmapItemsList.length).toBeGreaterThan(0);
-    firstRoadmapItemId = roadmapItemsList[0]!.id;
+    const listRes = await req("/api/v1/interview-targets", { token: tokenA });
+    expect(listRes.status).toBe(200);
+    expect((listRes.json.data as { total: number }).total).toBe(1);
 
-    const patchRoadmap = await req(`/api/v1/roadmap/items/${firstRoadmapItemId}`, {
+    const updated = await req(`/api/v1/interview-targets/${targetId}`, {
       method: "PATCH",
       token: tokenA,
-      body: { status: "learning" }
+      body: { target_role: "Growth & Digital Marketing Specialist" }
     });
-    expect(patchRoadmap.status).toBe(200);
-
-    // Learning Hub
-    const learning = await req("/api/v1/learning-resources", { token: tokenA });
-    expect(learning.status).toBe(200);
-    const resources = (learning.json.data as { resources: Array<{ id: string }> }).resources;
-    expect(resources.length).toBeGreaterThan(0);
-    firstResourceId = resources[0]!.id;
-
-    const bookmark = await req(`/api/v1/learning-resources/${firstResourceId}/bookmark`, {
-      method: "POST",
-      token: tokenA,
-      body: { is_bookmarked: true }
-    });
-    expect(bookmark.status).toBe(200);
-
-    const learnProg = await req(`/api/v1/learning-resources/${firstResourceId}/progress`, {
-      method: "PATCH",
-      token: tokenA,
-      body: { is_completed: true, progress_percent: 100 }
-    });
-    expect(learnProg.status).toBe(200);
+    expect(updated.status).toBe(200);
+    expect(
+      (updated.json.data as { target: { target_role: string } }).target.target_role
+    ).toBe("Growth & Digital Marketing Specialist");
   });
 
-  it("AC-05, AC-07, AC-08, AC-09: Interview 3 & 5 questions, transcript edit, idempotency, fake quote rejection, insufficient evidence, retry, report & progress", async () => {
-    // 5-question session
-    const sess5 = await req("/api/v1/interview/sessions", {
+  it("creates and runs interview sessions without seeder dependencies, including AI questions, evaluation, and reports", async () => {
+    // 1. Deferred session works even with empty question_bank
+    const deferredRes = await req("/api/v1/interview/sessions", {
       method: "POST",
       token: tokenA,
       body: {
-        career_slug: "backend-developer",
-        target_role: "Backend Developer",
-        experience_level: "beginner",
-        locale: "id-ID",
+        interview_target_id: targetId,
         modality: "text",
-        total_questions: 5
+        total_questions: 3,
+        question_source: "deferred"
       }
     });
-    expect(sess5.status).toBe(201);
-    const sess5Data = sess5.json.data as { session: { id: string }; turns: unknown[] };
-    expect(sess5Data.turns).toHaveLength(5);
-    session5Id = sess5Data.session.id;
+    expect(deferredRes.status).toBe(201);
+    const deferredData = deferredRes.json.data as {
+      session: { id: string; status: string; target_role: string; company_name: string };
+      turns: unknown[];
+    };
+    expect(deferredData.session.status).toBe("created");
+    expect(deferredData.session.target_role).toBe("Growth & Digital Marketing Specialist");
+    expect(deferredData.session.company_name).toBe("PT Nusantara Kreatif");
+    expect(deferredData.turns).toHaveLength(0);
+    deferredSessionId = deferredData.session.id;
 
-    // 3-question session
-    const sess3 = await req("/api/v1/interview/sessions", {
+    // Active session check
+    const activeRes = await req("/api/v1/interview/sessions/active", { token: tokenA });
+    expect(activeRes.status).toBe(200);
+    expect((activeRes.json.data as { session: { id: string } }).session.id).toBe(
+      deferredSessionId
+    );
+
+    // Start + add manual/AI turn + cancel
+    const started = await req(`/api/v1/interview/sessions/${deferredSessionId}/start`, {
+      method: "POST",
+      token: tokenA
+    });
+    expect(started.status).toBe(200);
+    expect((started.json.data as { session: { status: string } }).session.status).toBe(
+      "in_progress"
+    );
+
+    const addedTurn = await req(`/api/v1/interview/sessions/${deferredSessionId}/turns`, {
       method: "POST",
       token: tokenA,
       body: {
-        career_slug: "backend-developer",
-        target_role: "Backend Developer",
-        experience_level: "beginner",
-        locale: "id-ID",
-        modality: "voice",
-        total_questions: 3
+        question_text: "Ceritakan kampanye digital yang pernah kamu jalankan.",
+        is_follow_up: false
       }
     });
-    expect(sess3.status).toBe(201);
-    const sess3Data = sess3.json.data as {
-      session: { id: string };
+    expect(addedTurn.status).toBe(201);
+
+    const cancelled = await req(`/api/v1/interview/sessions/${deferredSessionId}/cancel`, {
+      method: "POST",
+      token: tokenA
+    });
+    expect(cancelled.status).toBe(200);
+    expect((cancelled.json.data as { status: string }).status).toBe("cancelled");
+
+    // 2. AI-generated session with 3 questions for any custom role
+    const aiSessRes = await req("/api/v1/interview/sessions", {
+      method: "POST",
+      token: tokenA,
+      headers: { "Idempotency-Key": `sess-ai-${suffix}` },
+      body: {
+        target_role: "Backend Engineer",
+        company_name: "Tech Corp",
+        experience_level: "intermediate",
+        interview_language: "id-ID",
+        interview_type: "technical",
+        modality: "voice",
+        total_questions: 3,
+        question_source: "ai"
+      }
+    });
+    expect(aiSessRes.status).toBe(201);
+    const aiSessData = aiSessRes.json.data as {
+      session: { id: string; status: string };
       turns: Array<{ id: string }>;
     };
-    expect(sess3Data.turns).toHaveLength(3);
-    session3Id = sess3Data.session.id;
-    firstTurnId = sess3Data.turns[0]!.id;
+    expect(aiSessData.session.status).toBe("in_progress");
+    expect(aiSessData.turns).toHaveLength(3);
+    aiSessionId = aiSessData.session.id;
+    turn1Id = aiSessData.turns[0]!.id;
+    turn2Id = aiSessData.turns[1]!.id;
+    turn3Id = aiSessData.turns[2]!.id;
 
     // Pause & resume
-    expect((await req(`/api/v1/interview/sessions/${session3Id}/pause`, { method: "POST", token: tokenA })).status).toBe(200);
-    const resumed = await req(`/api/v1/interview/sessions/${session3Id}/resume`, { method: "POST", token: tokenA });
+    expect(
+      (
+        await req(`/api/v1/interview/sessions/${aiSessionId}/pause`, {
+          method: "POST",
+          token: tokenA
+        })
+      ).status
+    ).toBe(200);
+    const resumed = await req(`/api/v1/interview/sessions/${aiSessionId}/resume`, {
+      method: "POST",
+      token: tokenA
+    });
     expect(resumed.status).toBe(200);
-    expect((resumed.json.data as Record<string, unknown>).auto_open_mic).toBe(false);
+    expect((resumed.json.data as { auto_open_mic: boolean }).auto_open_mic).toBe(false);
 
-    // Create attempt + edit transcript (AC-07)
-    const createAtt = await req(`/api/v1/interview/sessions/${session3Id}/turns/${firstTurnId}/attempts`, {
+    // Turn 1: create attempt, edit transcript, submit with Idempotency-Key
+    const att1 = await req(`/api/v1/interview/sessions/${aiSessionId}/turns/${turn1Id}/attempts`, {
       method: "POST",
       token: tokenA,
       body: {
-        transcript_text: "Saat proyek kampus API lambat.",
+        transcript_text: "Draft awal.",
         transcript_source: "voice",
-        stt_confidence: 0.87
+        stt_confidence: 0.9
       }
     });
-    expect(createAtt.status).toBe(201);
-    firstAttemptId = (createAtt.json.data as { id: string }).id;
+    expect(att1.status).toBe(201);
+    attempt1Id = (att1.json.data as { id: string }).id;
 
     const editedText =
       "Saat mengerjakan proyek tugas akhir kampus, endpoint pendaftaran mengalami error 500 ketika beban tinggi. " +
-      "Tugas saya sebagai backend developer adalah mengidentifikasi penyebab bug dan memperbaikinya sebelum demo. " +
+      "Tugas saya sebagai backend engineer adalah mengidentifikasi penyebab bug dan memperbaikinya sebelum rilis. " +
       "Saya memeriksa log PostgreSQL, menambahkan composite index pada kolom pencarian, serta menambahkan validasi Zod. " +
       "Hasilnya waktu respons turun drastis dan seluruh pengujian berjalan stabil tanpa error.";
 
-    const editRes = await req(`/api/v1/interview/attempts/${firstAttemptId}/transcript`, {
+    const editRes = await req(`/api/v1/interview/attempts/${attempt1Id}/transcript`, {
       method: "PATCH",
       token: tokenA,
       body: { transcript_text: editedText }
     });
     expect(editRes.status).toBe(200);
-    expect((editRes.json.data as Record<string, unknown>).transcript_edited).toBe(true);
-    expect((editRes.json.data as Record<string, unknown>).transcript_version).toBe(2);
+    expect((editRes.json.data as { transcript_edited: boolean }).transcript_edited).toBe(true);
 
-    // Submit with Idempotency-Key
-    const idemKey = `idem-eval-${suffix}`;
-    const submit1 = await req(`/api/v1/interview/attempts/${firstAttemptId}/submit`, {
+    const idemKey = `eval-1-${suffix}`;
+    const eval1 = await req(`/api/v1/interview/attempts/${attempt1Id}/submit`, {
       method: "POST",
       token: tokenA,
       headers: { "Idempotency-Key": idemKey }
     });
-    expect(submit1.status).toBe(201);
-    const eval1 = (submit1.json.data as { evaluation: { status: string; overall_score: number | null; evidence_quotes: unknown[] } }).evaluation;
-    expect(eval1.status).toBe("SUFFICIENT");
-    expect(typeof eval1.overall_score).toBe("number");
-    expect(eval1.evidence_quotes.length).toBeGreaterThanOrEqual(3);
+    expect(eval1.status).toBe(201);
+    const eval1Data = (
+      eval1.json.data as {
+        evaluation: { status: string; overall_score: number | null; evidence_quotes: unknown[] };
+      }
+    ).evaluation;
+    expect(eval1Data.status).toBe("SUFFICIENT");
+    expect(eval1Data.overall_score).toBe(84);
+    expect(eval1Data.evidence_quotes.length).toBeGreaterThanOrEqual(3);
 
-    // Duplicate submission with same key -> idempotent replay
-    const submitReplay = await req(`/api/v1/interview/attempts/${firstAttemptId}/submit`, {
+    // Duplicate submit with same key -> replay
+    const replay = await req(`/api/v1/interview/attempts/${attempt1Id}/submit`, {
       method: "POST",
       token: tokenA,
       headers: { "Idempotency-Key": idemKey }
     });
-    expect(submitReplay.status).toBe(200);
-    expect((submitReplay.json.data as Record<string, unknown>).idempotent_replay).toBe(true);
+    expect(replay.status).toBe(200);
+    expect((replay.json.data as { idempotent_replay: boolean }).idempotent_replay).toBe(true);
 
-    // Retry attempt creates new evaluation without deleting previous
-    const retryRes = await req(`/api/v1/interview/attempts/${firstAttemptId}/retry`, {
+    // Turn 2: Fake quote rejected; no score fabricated
+    const att2 = await req(`/api/v1/interview/sessions/${aiSessionId}/turns/${turn2Id}/attempts`, {
+      method: "POST",
+      token: tokenA,
+      body: {
+        transcript_text:
+          "[[MOCK_FAKE_QUOTE]] Saya membantu tim menyelesaikan proyek tepat waktu.",
+        transcript_source: "text"
+      }
+    });
+    const att2Id = (att2.json.data as { id: string }).id;
+    const eval2 = await req(`/api/v1/interview/attempts/${att2Id}/submit`, {
+      method: "POST",
+      token: tokenA,
+      headers: { "Idempotency-Key": `eval-2-${suffix}` }
+    });
+    expect(eval2.status).toBe(201);
+    const eval2Data = (
+      eval2.json.data as {
+        evaluation: { status: string; overall_score: number | null; rejected_evidence_count: number };
+      }
+    ).evaluation;
+    expect(eval2Data.status).toBe("INSUFFICIENT_EVIDENCE");
+    expect(eval2Data.overall_score).toBeNull();
+    expect(eval2Data.rejected_evidence_count).toBeGreaterThan(0);
+
+    // Turn 3: Invalid AI response -> 502 AND turn status restored to "pending" (not stuck in "evaluating")
+    const att3 = await req(`/api/v1/interview/sessions/${aiSessionId}/turns/${turn3Id}/attempts`, {
+      method: "POST",
+      token: tokenA,
+      body: {
+        transcript_text:
+          "[[MOCK_INVALID_RESPONSE]] Jawaban ini menguji pemulihan status turn saat AI gagal.",
+        transcript_source: "text"
+      }
+    });
+    const att3Id = (att3.json.data as { id: string }).id;
+    const failedEval = await req(`/api/v1/interview/attempts/${att3Id}/submit`, {
+      method: "POST",
+      token: tokenA,
+      headers: { "Idempotency-Key": `eval-3-fail-${suffix}` }
+    });
+    expect(failedEval.status).toBe(502);
+
+    const sessionCheck = await req(`/api/v1/interview/sessions/${aiSessionId}`, { token: tokenA });
+    const turn3State = (
+      sessionCheck.json.data as { turns: Array<{ id: string; status: string }> }
+    ).turns.find((t) => t.id === turn3Id);
+    expect(turn3State?.status).toBe("pending");
+
+    // Complete session + request AI session report
+    const completed = await req(`/api/v1/interview/sessions/${aiSessionId}/complete`, {
       method: "POST",
       token: tokenA
     });
-    expect(retryRes.status).toBe(201);
-    expect(((retryRes.json.data as Record<string, unknown>).evaluation as Record<string, unknown>).evaluation_number).toBe(2);
+    expect(completed.status).toBe(200);
+    expect((completed.json.data as { session: { status: string } }).session.status).toBe(
+      "completed"
+    );
 
-    // Turn 2: Fake quote from AI MUST be rejected and yield INSUFFICIENT_EVIDENCE + overall_score = null (AC-08)
-    const turn2Id = sess3Data.turns[1]!.id;
-    const fakeAtt = await req(`/api/v1/interview/sessions/${session3Id}/turns/${turn2Id}/attempts`, {
+    const genReport = await req(`/api/v1/interview/sessions/${aiSessionId}/evaluate`, {
       method: "POST",
-      token: tokenA,
+      token: tokenA
+    });
+    expect(genReport.status).toBe(200);
+    expect((genReport.json.data as { status: string; overall_score: number }).overall_score).toBe(
+      82.5
+    );
+
+    const reportsList = await req("/api/v1/reports", { token: tokenA });
+    expect(reportsList.status).toBe(200);
+    expect((reportsList.json.data as { total: number }).total).toBe(2);
+
+    const reportDetail = await req(`/api/v1/reports/${aiSessionId}`, { token: tokenA });
+    expect(reportDetail.status).toBe(200);
+    expect(
+      (reportDetail.json.data as { summary: { overall_score: number } }).summary.overall_score
+    ).toBe(82.5);
+  });
+
+  it("manages universal interview learning units/lessons and reflects real progress", async () => {
+    const createUnit = await req("/api/v1/admin/learning/units", {
+      method: "POST",
+      token: tokenAdmin,
       body: {
-        transcript_text: "[[MOCK_FAKE_QUOTE]] Saya membantu tim menyelesaikan proyek akhir semester tepat waktu bersama teman sekelas.",
-        transcript_source: "text"
+        slug: `star-method-${suffix}`,
+        title: "Menguasai Metode STAR",
+        description: "Panduan praktis menjawab pertanyaan perilaku.",
+        category: "star_method",
+        level: "all",
+        locale: "id-ID",
+        order_index: 1,
+        estimated_minutes: 15
       }
     });
-    const fakeAttId = (fakeAtt.json.data as { id: string }).id;
-    const fakeEvalRes = await req(`/api/v1/interview/attempts/${fakeAttId}/submit`, {
-      method: "POST",
-      token: tokenA,
-      headers: { "Idempotency-Key": `idem-fake-${suffix}` }
-    });
-    expect(fakeEvalRes.status).toBe(201);
-    const fakeEval = (fakeEvalRes.json.data as { evaluation: { status: string; overall_score: number | null; rejected_evidence_count: number } }).evaluation;
-    expect(fakeEval.status).toBe("INSUFFICIENT_EVIDENCE");
-    expect(fakeEval.overall_score).toBeNull();
-    expect(fakeEval.rejected_evidence_count).toBeGreaterThan(0);
+    expect(createUnit.status).toBe(201);
+    unitId = (createUnit.json.data as { unit: { id: string } }).unit.id;
 
-    // Turn 3: Insufficient evidence -> overall_score = null
-    const turn3Id = sess3Data.turns[2]!.id;
-    const insuffAtt = await req(`/api/v1/interview/sessions/${session3Id}/turns/${turn3Id}/attempts`, {
+    const createLesson = await req(`/api/v1/admin/learning/units/${unitId}/lessons`, {
       method: "POST",
-      token: tokenA,
+      token: tokenAdmin,
       body: {
-        transcript_text: "[[MOCK_INSUFFICIENT]] Ya pernah.",
-        transcript_source: "text"
+        slug: `lesson-star-1-${suffix}`,
+        title: "Struktur Situation, Task, Action, Result",
+        summary: "Membedakan Action dan Result secara konkret.",
+        content_markdown: "# Metode STAR\nJelaskan situasi, tugas, aksi spesifik, dan hasil.",
+        order_index: 1,
+        estimated_minutes: 10
       }
     });
-    const insuffAttId = (insuffAtt.json.data as { id: string }).id;
-    const insuffEvalRes = await req(`/api/v1/interview/attempts/${insuffAttId}/submit`, {
-      method: "POST",
-      token: tokenA,
-      headers: { "Idempotency-Key": `idem-insuff-${suffix}` }
-    });
-    expect(insuffEvalRes.status).toBe(201);
-    const insuffEval = (insuffEvalRes.json.data as { evaluation: { status: string; overall_score: number | null } }).evaluation;
-    expect(insuffEval.status).toBe("INSUFFICIENT_EVIDENCE");
-    expect(insuffEval.overall_score).toBeNull();
+    expect(createLesson.status).toBe(201);
+    lessonId = (createLesson.json.data as { lesson: { id: string } }).lesson.id;
 
-    // Invalid AI response rejected with 502; fallback produces honest null score
-    const invalidAtt = await req(`/api/v1/interview/sessions/${session3Id}/turns/${turn3Id}/attempts`, {
-      method: "POST",
-      token: tokenA,
-      body: {
-        transcript_text: "[[MOCK_INVALID_RESPONSE]] Jawaban ini menguji validasi skema response AI.",
-        transcript_source: "text"
-      }
-    });
-    const invalidAttId = (invalidAtt.json.data as { id: string }).id;
-    const invalidSubmit = await req(`/api/v1/interview/attempts/${invalidAttId}/submit`, {
-      method: "POST",
-      token: tokenA,
-      headers: { "Idempotency-Key": `idem-invalid-${suffix}` }
-    });
-    expect(invalidSubmit.status).toBe(502);
+    const listUnits = await req("/api/v1/learning/units", { token: tokenA });
+    expect(listUnits.status).toBe(200);
+    expect((listUnits.json.data as { units: unknown[] }).units.length).toBeGreaterThanOrEqual(1);
 
-    const fallbackSubmit = await req(`/api/v1/interview/attempts/${invalidAttId}/submit`, {
-      method: "POST",
+    const completeLesson = await req(`/api/v1/learning/lessons/${lessonId}/progress`, {
+      method: "PATCH",
       token: tokenA,
-      headers: { "Idempotency-Key": `idem-fallback-${suffix}` },
-      body: { allow_fallback_on_ai_error: true }
+      body: { is_completed: true, progress_percent: 100 }
     });
-    expect(fallbackSubmit.status).toBe(201);
-    const fbEval = (fallbackSubmit.json.data as { evaluation: { overall_score: number | null; evaluator_source: string } }).evaluation;
-    expect(fbEval.overall_score).toBeNull();
-    expect(fbEval.evaluator_source).toBe("safe_fallback_no_ai");
-
-    // Report (AC-09) & Progress
-    const reportRes = await req(`/api/v1/interview/sessions/${session3Id}/report`, { token: tokenA });
-    expect(reportRes.status).toBe(200);
-    const reportData = reportRes.json.data as {
-      summary: { weak_turn_ids: string[] };
-      evaluation_limits: string;
-    };
-    expect(reportData.summary.weak_turn_ids.length).toBeGreaterThan(0);
-    expect(reportData.evaluation_limits.length).toBeGreaterThan(10);
+    expect(completeLesson.status).toBe(200);
+    expect((completeLesson.json.data as { is_completed: boolean }).is_completed).toBe(true);
 
     const progressRes = await req("/api/v1/progress", { token: tokenA });
     expect(progressRes.status).toBe(200);
-    expect(((progressRes.json.data as Record<string, unknown>).interview_stats as Record<string, unknown>).total_sessions).toBe(2);
+    const progData = progressRes.json.data as {
+      interview_stats: { total_sessions: number; completed_sessions: number };
+      learning_stats: { lessons_completed: number };
+    };
+    expect(progData.interview_stats.total_sessions).toBe(2);
+    expect(progData.interview_stats.completed_sessions).toBe(1);
+    expect(progData.learning_stats.lessons_completed).toBe(1);
   });
 
-  it("AC-11 & AC-12: Cross-account isolation, settings, privacy export, delete session & delete account", async () => {
-    // User B MUST NOT access User A's preparation, session, or report
-    expect([403, 404]).toContain(
-      (await req(`/api/v1/personalization/preparation/${prepRunId}`, { token: tokenB })).status
+  it("enforces cross-account isolation, privacy export, delete session, and delete account", async () => {
+    // User B MUST NOT read/modify User A's targets, sessions, or reports
+    expect((await req(`/api/v1/interview-targets/${targetId}`, { token: tokenB })).status).toBe(404);
+    expect((await req(`/api/v1/interview/sessions/${aiSessionId}`, { token: tokenB })).status).toBe(
+      404
     );
-    expect((await req(`/api/v1/interview/sessions/${session3Id}`, { token: tokenB })).status).toBe(404);
-    expect((await req(`/api/v1/interview/sessions/${session3Id}/report`, { token: tokenB })).status).toBe(404);
-    expect((await req(`/api/v1/interview/sessions/${session3Id}`, { method: "DELETE", token: tokenB })).status).toBe(404);
+    expect((await req(`/api/v1/reports/${aiSessionId}`, { token: tokenB })).status).toBe(404);
 
-    // Settings
-    const patchSettings = await req("/api/v1/settings", {
-      method: "PATCH",
-      token: tokenA,
-      body: {
-        subtitle_enabled: true,
-        contrast_mode: "high",
-        reduced_motion: true,
-        input_method: "text"
-      }
-    });
-    expect(patchSettings.status).toBe(200);
-    expect((patchSettings.json.data as Record<string, unknown>).contrast_mode).toBe("high");
+    // Privacy info & export
+    const privInfo = await req("/api/v1/privacy", { token: tokenA });
+    expect(privInfo.status).toBe(200);
 
-    // Privacy Export
     const exported = await req("/api/v1/privacy/export", { token: tokenA });
     expect(exported.status).toBe(200);
-    expect(((exported.json.data as Record<string, unknown>).interview_sessions as unknown[]).length).toBe(2);
+    const exportData = exported.json.data as {
+      interview_targets: unknown[];
+      interview_sessions: unknown[];
+      interview_reports: unknown[];
+      lesson_progress: unknown[];
+    };
+    expect(exportData.interview_targets).toHaveLength(1);
+    expect(exportData.interview_sessions).toHaveLength(2);
+    expect(exportData.interview_reports).toHaveLength(1);
+    expect(exportData.lesson_progress).toHaveLength(1);
 
     // Delete single session
-    const delSess = await req(`/api/v1/interview/sessions/${session5Id}`, {
-      method: "DELETE",
-      token: tokenA
-    });
-    expect(delSess.status).toBe(200);
-    expect((await req(`/api/v1/interview/sessions/${session5Id}`, { token: tokenA })).status).toBe(404);
+    expect(
+      (
+        await req(`/api/v1/interview/sessions/${deferredSessionId}`, {
+          method: "DELETE",
+          token: tokenA
+        })
+      ).status
+    ).toBe(200);
+    expect(
+      (await req(`/api/v1/interview/sessions/${deferredSessionId}`, { token: tokenA })).status
+    ).toBe(404);
 
-    // Delete both test accounts cleanly
+    // Clean up test accounts
     expect((await req("/api/v1/account", { method: "DELETE", token: tokenA })).status).toBe(200);
     expect((await req("/api/v1/account", { method: "DELETE", token: tokenB })).status).toBe(200);
-
-    // Deleted account token must no longer authenticate
+    expect((await req("/api/v1/account", { method: "DELETE", token: tokenAdmin })).status).toBe(
+      200
+    );
     expect((await req("/api/v1/me", { token: tokenA })).status).toBe(401);
   });
 });

@@ -1,36 +1,39 @@
 import { Hono } from "hono";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, or } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import {
+  interviewReports,
   interviewSessions,
   interviewTurnAttempts,
   interviewTurns,
   turnEvaluations
 } from "../../db/schema/interview.js";
 import { AppError } from "../../lib/errors.js";
-import { getAuthUser, jsonData, parseUuidParam } from "../../lib/http.js";
+import { getAuthUser, jsonData, parseQueryParam, parseUuidParam } from "../../lib/http.js";
+import { roundTo } from "../../lib/math.js";
 import { requireAuth } from "../../middleware/auth.js";
-import { roundTo } from "../riasec/scorer.js";
 import type { AppEnv } from "../../types/app.js";
 
 export const reportRoutes = new Hono<AppEnv>();
 reportRoutes.use("*", requireAuth);
 
-reportRoutes.get("/interview/sessions/:id/report", async (c) => {
-  const user = getAuthUser(c);
-  const sessionId = parseUuidParam(c.req.param("id"), "id");
-
+async function buildSessionReport(userId: string, sessionId: string) {
   const [session] = await db
     .select()
     .from(interviewSessions)
-    .where(and(eq(interviewSessions.id, sessionId), eq(interviewSessions.userId, user.id)))
+    .where(and(eq(interviewSessions.id, sessionId), eq(interviewSessions.userId, userId)))
     .limit(1);
 
   if (!session) {
     throw new AppError("SESSION_NOT_FOUND", 404, "Interview session was not found.");
   }
 
-  const [turns, attempts, evaluations] = await Promise.all([
+  const [storedReportRows, turns, attempts, evaluations] = await Promise.all([
+    db
+      .select()
+      .from(interviewReports)
+      .where(and(eq(interviewReports.sessionId, session.id), eq(interviewReports.userId, userId)))
+      .limit(1),
     db
       .select()
       .from(interviewTurns)
@@ -42,7 +45,7 @@ reportRoutes.get("/interview/sessions/:id/report", async (c) => {
       .where(
         and(
           eq(interviewTurnAttempts.sessionId, session.id),
-          eq(interviewTurnAttempts.userId, user.id)
+          eq(interviewTurnAttempts.userId, userId)
         )
       )
       .orderBy(asc(interviewTurnAttempts.attemptNumber)),
@@ -50,10 +53,12 @@ reportRoutes.get("/interview/sessions/:id/report", async (c) => {
       .select()
       .from(turnEvaluations)
       .where(
-        and(eq(turnEvaluations.sessionId, session.id), eq(turnEvaluations.userId, user.id))
+        and(eq(turnEvaluations.sessionId, session.id), eq(turnEvaluations.userId, userId))
       )
       .orderBy(asc(turnEvaluations.evaluationNumber))
   ]);
+
+  const storedReport = storedReportRows[0] ?? null;
 
   const evalsByAttempt = new Map<string, typeof evaluations>();
   for (const ev of evaluations) {
@@ -72,6 +77,9 @@ reportRoutes.get("/interview/sessions/:id/report", async (c) => {
   const weakTurnIds: string[] = [];
   const sufficientTurnScores: number[] = [];
   const dimensionAccumulator: Record<string, { sum: number; count: number }> = {};
+  const collectedStrengths: string[] = [];
+  const collectedWeaknesses: string[] = [];
+  const collectedSuggestions: string[] = [];
 
   const turnReports = turns.map((turn) => {
     const turnAttempts = attemptsByTurn.get(turn.id) ?? [];
@@ -96,10 +104,14 @@ reportRoutes.get("/interview/sessions/:id/report", async (c) => {
               dimension_results: latestEval.dimensionResultsJson,
               evidence_quotes: latestEval.evidenceQuotesJson,
               missing_aspects: latestEval.missingAspectsJson,
+              strengths: latestEval.strengthsJson,
+              weaknesses: latestEval.weaknessesJson,
               improvement_tips: latestEval.improvementTipsJson,
               improved_example: latestEval.improvedExample,
+              star_analysis: latestEval.starAnalysisJson,
               sufficiency_reasons: latestEval.sufficiencyReasonsJson,
               evaluator_source: latestEval.evaluatorSource,
+              evaluation_version: latestEval.evaluationVersion,
               rubric_version: latestEval.rubricVersion,
               model_manifest_version: latestEval.modelManifestVersion,
               created_at: latestEval.createdAt.toISOString()
@@ -113,24 +125,36 @@ reportRoutes.get("/interview/sessions/:id/report", async (c) => {
 
     if (!latestEval || latestEval.status === "INSUFFICIENT_EVIDENCE") {
       weakTurnIds.push(turn.id);
-    } else if (typeof latestEval.overall_score === "number") {
-      sufficientTurnScores.push(latestEval.overall_score);
-      if (latestEval.overall_score < 70) {
-        weakTurnIds.push(turn.id);
+    } else {
+      if (typeof latestEval.overall_score === "number") {
+        sufficientTurnScores.push(latestEval.overall_score);
+        if (latestEval.overall_score < 70) {
+          weakTurnIds.push(turn.id);
+        }
       }
       for (const [dim, res] of Object.entries(latestEval.dimension_results)) {
         if (typeof res.level === "number") {
+          const maxScore = res.max_score > 0 ? res.max_score : 100;
+          const normalized = maxScore === 100 ? res.level : (res.level / maxScore) * 100;
           const acc = dimensionAccumulator[dim] ?? { sum: 0, count: 0 };
-          acc.sum += (res.level / res.max_score) * 100;
+          acc.sum += normalized;
           acc.count += 1;
           dimensionAccumulator[dim] = acc;
         }
       }
     }
 
+    if (latestEval) {
+      collectedStrengths.push(...latestEval.strengths);
+      collectedWeaknesses.push(...latestEval.weaknesses);
+      collectedSuggestions.push(...latestEval.improvement_tips);
+    }
+
     return {
       turn_id: turn.id,
       turn_order: turn.turnOrder,
+      speaker: turn.speaker,
+      is_follow_up: turn.isFollowUp,
       question_version: turn.questionVersion,
       question_text: turn.questionText,
       question_type: turn.questionType,
@@ -141,28 +165,48 @@ reportRoutes.get("/interview/sessions/:id/report", async (c) => {
     };
   });
 
-  const allTurnsSufficient =
-    turns.length > 0 && sufficientTurnScores.length === turns.length;
-  const sessionOverallScore = allTurnsSufficient
-    ? roundTo(
-        sufficientTurnScores.reduce((sum, score) => sum + score, 0) /
-          sufficientTurnScores.length,
-        2
-      )
-    : null;
+  // Never fabricate a score: use AI session report score if present, otherwise average only AI-provided turn scores.
+  const overallScore =
+    storedReport?.overallScore ??
+    (turns.length > 0 && sufficientTurnScores.length === turns.length
+      ? roundTo(
+          sufficientTurnScores.reduce((sum, score) => sum + score, 0) /
+            sufficientTurnScores.length,
+          2
+        )
+      : null);
 
-  const dimensionAverages = Object.fromEntries(
-    Object.entries(dimensionAccumulator).map(([dim, acc]) => [
-      dim,
-      roundTo(acc.sum / acc.count, 2)
-    ])
-  );
+  const dimensionAverages =
+    storedReport && Object.keys(storedReport.dimensionScoresJson).length > 0
+      ? storedReport.dimensionScoresJson
+      : Object.fromEntries(
+          Object.entries(dimensionAccumulator).map(([dim, acc]) => [
+            dim,
+            roundTo(acc.sum / acc.count, 2)
+          ])
+        );
 
-  return jsonData(c, {
+  const evaluatedCount = turnReports.filter((t) => t.latest_attempt?.latest_evaluation).length;
+  const sufficientCount = turnReports.filter(
+    (t) => t.latest_attempt?.latest_evaluation?.status === "SUFFICIENT"
+  ).length;
+
+  const evaluationStatus = storedReport
+    ? storedReport.status
+    : evaluatedCount === 0
+      ? "pending"
+      : evaluatedCount < turns.length
+        ? "processing"
+        : "completed";
+
+  return {
+    report_id: storedReport?.id ?? null,
     session: {
       id: session.id,
-      career_slug: session.careerSlug,
+      interview_target_id: session.interviewTargetId,
       target_role: session.targetRole,
+      company_name: session.companyName,
+      interview_type: session.interviewType,
       experience_level: session.experienceLevel,
       locale: session.locale,
       modality: session.modality,
@@ -174,17 +218,113 @@ reportRoutes.get("/interview/sessions/:id/report", async (c) => {
       completed_at: session.completedAt?.toISOString() ?? null
     },
     summary: {
-      status: allTurnsSufficient ? "SUFFICIENT" : "INSUFFICIENT_EVIDENCE",
-      overall_score: sessionOverallScore,
-      sufficient_turns: sufficientTurnScores.length,
+      evaluation_status: evaluationStatus,
+      status:
+        turns.length > 0 && sufficientCount === turns.length
+          ? "SUFFICIENT"
+          : "INSUFFICIENT_EVIDENCE",
+      overall_score: overallScore,
+      sufficient_turns: sufficientCount,
+      evaluated_turns: evaluatedCount,
       total_turns: turns.length,
       dimension_scores: dimensionAverages,
+      strengths:
+        storedReport && storedReport.strengthsJson.length > 0
+          ? storedReport.strengthsJson
+          : Array.from(new Set(collectedStrengths)),
+      weaknesses:
+        storedReport && storedReport.weaknessesJson.length > 0
+          ? storedReport.weaknessesJson
+          : Array.from(new Set(collectedWeaknesses)),
+      improvement_suggestions:
+        storedReport && storedReport.improvementSuggestionsJson.length > 0
+          ? storedReport.improvementSuggestionsJson
+          : Array.from(new Set(collectedSuggestions)),
+      summary_text: storedReport?.summaryText ?? null,
+      star_analysis: storedReport?.starAnalysisJson ?? null,
+      evaluation_version: storedReport?.evaluationVersion ?? null,
       weak_turn_ids: weakTurnIds
     },
     turns: turnReports,
     evaluation_limits:
-      "Rapor ini hanya berdasarkan kutipan bukti yang diverifikasi pada transkrip jawaban menggunakan rubrik STAR terversi. INKARIER adalah alat latihan mandiri, bukan keputusan seleksi HRD atau psikotes."
+      "Rapor ini menyajikan hasil evaluasi AI/ML yang tersimpan dan bukti kutipan yang diverifikasi pada transkrip jawaban. INKARIER adalah platform latihan wawancara kerja, bukan keputusan rekrutmen."
+  };
+}
+
+reportRoutes.get("/reports", async (c) => {
+  const user = getAuthUser(c);
+  const rawLimit = Number(parseQueryParam(c, "limit") ?? 20);
+  const rawOffset = Number(parseQueryParam(c, "offset") ?? 0);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.trunc(rawLimit)), 100) : 20;
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+
+  const [reports, sessions] = await Promise.all([
+    db
+      .select()
+      .from(interviewReports)
+      .where(eq(interviewReports.userId, user.id))
+      .orderBy(desc(interviewReports.createdAt)),
+    db
+      .select()
+      .from(interviewSessions)
+      .where(eq(interviewSessions.userId, user.id))
+      .orderBy(desc(interviewSessions.createdAt))
+      .limit(limit)
+      .offset(offset)
+  ]);
+
+  const reportBySession = new Map(reports.map((r) => [r.sessionId, r]));
+
+  const items = sessions.map((s) => {
+    const rep = reportBySession.get(s.id);
+    return {
+      report_id: rep?.id ?? null,
+      session_id: s.id,
+      target_role: s.targetRole,
+      company_name: s.companyName,
+      interview_type: s.interviewType,
+      modality: s.modality,
+      session_status: s.status,
+      evaluation_status: rep?.status ?? (s.status === "completed" ? "pending" : "pending"),
+      overall_score: rep?.overallScore ?? null,
+      evaluation_version: rep?.evaluationVersion ?? null,
+      generated_at: rep?.generatedAt?.toISOString() ?? null,
+      created_at: s.createdAt.toISOString(),
+      completed_at: s.completedAt?.toISOString() ?? null
+    };
   });
+
+  return jsonData(c, {
+    reports: items,
+    total: items.length
+  });
+});
+
+reportRoutes.get("/reports/:id", async (c) => {
+  const user = getAuthUser(c);
+  const id = parseUuidParam(c.req.param("id"), "id");
+
+  const [reportRow] = await db
+    .select()
+    .from(interviewReports)
+    .where(
+      and(
+        eq(interviewReports.userId, user.id),
+        or(eq(interviewReports.id, id), eq(interviewReports.sessionId, id))
+      )
+    )
+    .limit(1);
+
+  const sessionId = reportRow ? reportRow.sessionId : id;
+  const report = await buildSessionReport(user.id, sessionId);
+  return jsonData(c, report);
+});
+
+reportRoutes.get("/interview/sessions/:id/report", async (c) => {
+  const user = getAuthUser(c);
+  const sessionId = parseUuidParam(c.req.param("id"), "id");
+  const report = await buildSessionReport(user.id, sessionId);
+  return jsonData(c, report);
 });
 
 export default reportRoutes;

@@ -42,6 +42,17 @@ identityRoutes.patch("/profile", async (c) => {
   return jsonData(c, view);
 });
 
+identityRoutes.get("/onboarding", async (c) => {
+  const user = getAuthUser(c);
+  const view = await getProfileView(user.id);
+  return jsonData(c, {
+    onboarding_done: view.routing.onboarding_done,
+    onboarding_step: view.profile.onboarding_step,
+    onboarding_completed_at: view.profile.onboarding_completed_at,
+    routing: view.routing
+  });
+});
+
 identityRoutes.patch("/onboarding", async (c) => {
   const user = getAuthUser(c);
   const body = await parseJsonBody(c, onboardingPatchSchema);

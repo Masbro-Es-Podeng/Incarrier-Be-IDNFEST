@@ -18,6 +18,11 @@ export function formatProfile(row: ProfileRow | undefined, userId: string) {
     user_category: row?.userCategory ?? null,
     experience_level: row?.experienceLevel ?? null,
     education_context: row?.educationContext ?? null,
+    major: row?.major ?? null,
+    work_experience: row?.workExperience ?? null,
+    organization_experience: row?.organizationExperience ?? null,
+    project_experience: row?.projectExperience ?? null,
+    highlighted_skills: row?.highlightedSkills ?? [],
     field_of_interest: row?.fieldOfInterest ?? [],
     target_role: row?.targetRole ?? null,
     career_goals: row?.careerGoals ?? null,
@@ -35,6 +40,13 @@ function toPatch(input: ProfileFieldsInput): ProfilePatchDb {
   if (input.user_category !== undefined) patch.userCategory = input.user_category;
   if (input.experience_level !== undefined) patch.experienceLevel = input.experience_level;
   if (input.education_context !== undefined) patch.educationContext = input.education_context;
+  if (input.major !== undefined) patch.major = input.major;
+  if (input.work_experience !== undefined) patch.workExperience = input.work_experience;
+  if (input.organization_experience !== undefined) {
+    patch.organizationExperience = input.organization_experience;
+  }
+  if (input.project_experience !== undefined) patch.projectExperience = input.project_experience;
+  if (input.highlighted_skills !== undefined) patch.highlightedSkills = input.highlighted_skills;
   if (input.field_of_interest !== undefined) patch.fieldOfInterest = input.field_of_interest;
   if (input.target_role !== undefined) patch.targetRole = input.target_role;
   if (input.career_goals !== undefined) patch.careerGoals = input.career_goals;
@@ -72,7 +84,6 @@ export async function updateOnboarding(
       const missing: string[] = [];
       if (!merged.userCategory) missing.push("user_category");
       if (!merged.experienceLevel) missing.push("experience_level");
-      if (!merged.careerGoals) missing.push("career_goals");
       if (missing.length > 0) {
         throw new AppError("ONBOARDING_INCOMPLETE", 400, "Onboarding is missing required answers.", {
           details: { missing_fields: missing }

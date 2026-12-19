@@ -25,6 +25,10 @@ export const aiEvidenceExtractionRequestSchema = z
     turn_id: z.string().min(1),
     attempt_id: z.string().min(1),
     target_role: z.string().min(1),
+    company_name: z.string().nullable().optional(),
+    job_description: z.string().nullable().optional(),
+    experience_level: z.string().optional(),
+    interview_type: z.string().optional(),
     question: z.string().min(1),
     locale: z.string().min(2),
     transcript: z.string().min(1),
@@ -61,6 +65,11 @@ export const aiEvidenceItemSchema = z
   })
   .strict();
 
+/**
+ * Supports the existing v1 evidence-extraction response while also accepting
+ * optional AI/ML-computed evaluation fields (overall_score, dimension_scores,
+ * strengths, weaknesses, star_analysis, evaluation_version) once agreed with AI/ML.
+ */
 export const aiEvidenceExtractionResponseSchema = z
   .object({
     request_id: z.string().min(1),
@@ -71,12 +80,117 @@ export const aiEvidenceExtractionResponseSchema = z
     improvement_tips: z.array(z.string()).optional(),
     improved_example: z.string().nullable().optional(),
     model_manifest_version: z.string().min(1),
+    prompt_version: z.string().nullable().optional(),
+    overall_score: z.number().min(0).max(100).nullable().optional(),
+    dimension_scores: z.record(z.string(), z.number().min(0).max(100).nullable()).optional(),
+    strengths: z.array(z.string()).optional(),
+    weaknesses: z.array(z.string()).optional(),
+    star_analysis: z.record(z.string(), z.unknown()).nullable().optional(),
+    evaluation_version: z.string().nullable().optional()
+  })
+  .strict();
+
+export const aiGenerateQuestionsRequestSchema = z
+  .object({
+    request_id: z.string().min(1),
+    session_id: z.string().min(1),
+    target_role: z.string().min(1),
+    company_name: z.string().nullable().optional(),
+    job_description: z.string().nullable().optional(),
+    experience_level: z.string().min(1),
+    interview_type: z.string().min(1),
+    locale: z.string().min(2),
+    total_questions: z.number().int().min(1).max(30),
+    additional_context: z.string().nullable().optional(),
+    candidate_profile: z
+      .object({
+        education_context: z.string().nullable().optional(),
+        major: z.string().nullable().optional(),
+        work_experience: z.string().nullable().optional(),
+        organization_experience: z.string().nullable().optional(),
+        project_experience: z.string().nullable().optional(),
+        highlighted_skills: z.array(z.string()).optional()
+      })
+      .optional()
+  })
+  .strict();
+
+export const aiGeneratedQuestionItemSchema = z
+  .object({
+    turn_order: z.number().int().positive(),
+    question_text: z.string().min(1),
+    question_type: z
+      .enum([
+        "introduction",
+        "motivation",
+        "experience",
+        "problem_solving",
+        "collaboration",
+        "communication",
+        "ethics_safety",
+        "situational"
+      ])
+      .default("experience"),
+    level: z.enum(["entry", "junior", "intermediate", "senior"]).default("entry"),
+    probes: z.array(z.string()).default([]),
+    competency_tags: z.array(z.string()).default([]),
+    question_version: z.string().nullable().optional(),
+    is_follow_up: z.boolean().default(false)
+  })
+  .strict();
+
+export const aiGenerateQuestionsResponseSchema = z
+  .object({
+    request_id: z.string().min(1),
+    questions: z.array(aiGeneratedQuestionItemSchema).min(1),
+    model_manifest_version: z.string().nullable().optional(),
     prompt_version: z.string().nullable().optional()
+  })
+  .strict();
+
+export const aiSessionReportRequestSchema = z
+  .object({
+    request_id: z.string().min(1),
+    session_id: z.string().min(1),
+    target_role: z.string().min(1),
+    company_name: z.string().nullable().optional(),
+    experience_level: z.string().min(1),
+    interview_type: z.string().min(1),
+    locale: z.string().min(2),
+    turns: z.array(
+      z.object({
+        turn_id: z.string().min(1),
+        turn_order: z.number().int().positive(),
+        question_text: z.string().min(1),
+        transcript: z.string().nullable(),
+        evaluation_status: z.string().nullable(),
+        overall_score: z.number().nullable()
+      })
+    )
+  })
+  .strict();
+
+export const aiSessionReportResponseSchema = z
+  .object({
+    request_id: z.string().min(1),
+    overall_score: z.number().min(0).max(100).nullable().optional(),
+    dimension_scores: z.record(z.string(), z.number().min(0).max(100).nullable()).default({}),
+    strengths: z.array(z.string()).default([]),
+    weaknesses: z.array(z.string()).default([]),
+    improvement_suggestions: z.array(z.string()).default([]),
+    summary_text: z.string().nullable().optional(),
+    star_analysis: z.record(z.string(), z.unknown()).nullable().optional(),
+    evaluation_version: z.string().nullable().optional(),
+    model_manifest_version: z.string().nullable().optional()
   })
   .strict();
 
 export type AiEvidenceExtractionRequest = z.infer<typeof aiEvidenceExtractionRequestSchema>;
 export type AiEvidenceExtractionResponse = z.infer<typeof aiEvidenceExtractionResponseSchema>;
+export type AiGenerateQuestionsRequest = z.infer<typeof aiGenerateQuestionsRequestSchema>;
+export type AiGenerateQuestionsResponse = z.infer<typeof aiGenerateQuestionsResponseSchema>;
+export type AiSessionReportRequest = z.infer<typeof aiSessionReportRequestSchema>;
+export type AiSessionReportResponse = z.infer<typeof aiSessionReportResponseSchema>;
 
 export type AiServiceErrorCode =
   | "AI_SERVICE_NOT_CONFIGURED"
@@ -114,17 +228,16 @@ export type AiServiceClientOptions = {
   fetchImpl?: typeof fetch;
 };
 
-/**
- * Backend -> External FastAPI AI/ML Service client.
- * Implements Blueprint v3.1 section 10: POST /internal/v1/evidence-extractions.
- * Never logs transcripts, API keys, or raw candidate content.
- */
-export async function evaluateEvidenceWithAi(
-  input: AiEvidenceExtractionRequest,
-  metadata: { requestId: string; idempotencyKey: string },
-  options: AiServiceClientOptions = {}
-): Promise<AiEvidenceExtractionResponse> {
-  const validatedInput = aiEvidenceExtractionRequestSchema.parse(input);
+async function postToAiService<TReq, TRes>(params: {
+  path: string;
+  requestSchema: z.ZodType<TReq, z.ZodTypeDef, unknown>;
+  responseSchema: z.ZodType<TRes, z.ZodTypeDef, unknown>;
+  input: TReq;
+  metadata: { requestId: string; idempotencyKey: string };
+  options?: AiServiceClientOptions;
+}): Promise<TRes> {
+  const validatedInput = params.requestSchema.parse(params.input);
+  const options = params.options ?? {};
   const baseUrl = options.baseUrl ?? process.env.AI_SERVICE_BASE_URL ?? env.AI_SERVICE_BASE_URL;
   const apiKey = options.apiKey ?? process.env.AI_SERVICE_API_KEY ?? env.AI_SERVICE_API_KEY;
   const timeoutMs = options.timeoutMs ?? env.AI_SERVICE_TIMEOUT_MS;
@@ -141,7 +254,7 @@ export async function evaluateEvidenceWithAi(
     );
   }
 
-  const url = new URL("/internal/v1/evidence-extractions", baseUrl);
+  const url = new URL(params.path, baseUrl);
   let lastError: AiServiceError | null = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -151,8 +264,8 @@ export async function evaluateEvidenceWithAi(
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${apiKey}`,
-          "X-Request-Id": metadata.requestId,
-          "Idempotency-Key": metadata.idempotencyKey
+          "X-Request-Id": params.metadata.requestId,
+          "Idempotency-Key": params.metadata.idempotencyKey
         },
         body: JSON.stringify(validatedInput),
         signal: AbortSignal.timeout(timeoutMs)
@@ -185,10 +298,11 @@ export async function evaluateEvidenceWithAi(
         );
       }
 
-      const parsed = aiEvidenceExtractionResponseSchema.safeParse(rawJson);
+      const parsed = params.responseSchema.safeParse(rawJson);
       if (!parsed.success) {
         logger.warn("ai_service_schema_mismatch", {
-          request_id: metadata.requestId,
+          request_id: params.metadata.requestId,
+          path: params.path,
           issue_count: parsed.error.issues.length
         });
         throw new AiServiceError(
@@ -225,4 +339,62 @@ export async function evaluateEvidenceWithAi(
     lastError ??
     new AiServiceError("AI_SERVICE_UNREACHABLE", "AI service call failed.", 503, true)
   );
+}
+
+/**
+ * Backend -> External FastAPI AI/ML Service client.
+ * Existing v1 contract: POST /internal/v1/evidence-extractions.
+ * Never logs transcripts, job descriptions, API keys, or raw candidate content.
+ */
+export async function evaluateEvidenceWithAi(
+  input: AiEvidenceExtractionRequest,
+  metadata: { requestId: string; idempotencyKey: string },
+  options: AiServiceClientOptions = {}
+): Promise<AiEvidenceExtractionResponse> {
+  return postToAiService({
+    path: "/internal/v1/evidence-extractions",
+    requestSchema: aiEvidenceExtractionRequestSchema,
+    responseSchema: aiEvidenceExtractionResponseSchema,
+    input,
+    metadata,
+    options
+  });
+}
+
+/**
+ * Proposed contract for AI/ML-driven interview question generation.
+ * Requires alignment with the AI/ML FastAPI service.
+ */
+export async function generateQuestionsWithAi(
+  input: AiGenerateQuestionsRequest,
+  metadata: { requestId: string; idempotencyKey: string },
+  options: AiServiceClientOptions = {}
+): Promise<AiGenerateQuestionsResponse> {
+  return postToAiService({
+    path: "/internal/v1/interview/questions",
+    requestSchema: aiGenerateQuestionsRequestSchema,
+    responseSchema: aiGenerateQuestionsResponseSchema,
+    input,
+    metadata,
+    options
+  });
+}
+
+/**
+ * Proposed contract for AI/ML-driven session-level interview report generation.
+ * Requires alignment with the AI/ML FastAPI service.
+ */
+export async function generateSessionReportWithAi(
+  input: AiSessionReportRequest,
+  metadata: { requestId: string; idempotencyKey: string },
+  options: AiServiceClientOptions = {}
+): Promise<AiSessionReportResponse> {
+  return postToAiService({
+    path: "/internal/v1/interview/reports",
+    requestSchema: aiSessionReportRequestSchema,
+    responseSchema: aiSessionReportResponseSchema,
+    input,
+    metadata,
+    options
+  });
 }

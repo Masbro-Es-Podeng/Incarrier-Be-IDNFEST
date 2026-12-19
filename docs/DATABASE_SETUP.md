@@ -13,55 +13,48 @@ Backend INKARIER menggunakan **PostgreSQL** dengan **Drizzle ORM**.
 
 ## 2. Buat Database `inkarier`
 
-Buka PowerShell atau pgAdmin, lalu buat database bernama `inkarier`:
-
 ```powershell
 psql -U postgres -c "CREATE DATABASE inkarier;"
 ```
 
-*(Jika sudah ada, lewati langkah ini.)*
-
 ## 3. Atur `DATABASE_URL` di `.env`
-
-Salin `.env.example` menjadi `.env` jika belum ada:
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Isi `DATABASE_URL` sesuai username/password PostgreSQL kamu:
+Isi `DATABASE_URL` sesuai kredensial PostgreSQL lokal Anda:
 
 ```env
 DATABASE_URL=postgresql://postgres:password_kamu@localhost:5432/inkarier
 ```
 
-## 4. Jalankan Migration & Seed
+## 4. Jalankan Migration
 
-1. Jalankan migration untuk membuat seluruh tabel:
-   ```powershell
-   npm run db:migrate
-   ```
-2. Untuk pengembangan & pengujian lokal (mengisi fixture RIASEC 18 item, katalog karier starter, learning resources, question bank, dan rubric fixture):
-   ```powershell
-   npm run db:seed:fixture
-   ```
-3. Untuk produksi (hanya master governance tanpa fixture dev):
-   ```powershell
-   npm run db:seed
-   ```
-4. (Opsional) Promosikan akun yang sudah terdaftar menjadi admin untuk menguji endpoint `/api/v1/admin/*`:
-   ```powershell
-   npm run admin:promote -- emailkamu@example.com admin
-   ```
+```powershell
+npm run db:migrate
+```
 
-## 5. Daftar Tabel Utama
+> **Catatan:** Aplikasi dan seluruh alur produk **tidak bergantung** pada script seeder untuk berjalan. Jika database masih kosong, API akan mengembalikan empty state yang valid (`[]` / `null` / `total: 0`).
+>
+> Script utilitas opsional:
+> - `npm run db:seed` — Mengisi master metadata governance minimal (`rubric_versions`, `model_manifests`).
+> - `npm run admin:promote -- emailkamu@example.com admin` — Mempromosikan akun terdaftar menjadi `admin`.
+
+## 5. Daftar Tabel Inti (Active Product Schema)
 
 Seluruh skema berada di `src/db/schema/`:
-- **Auth (Better Auth):** `user`, `session`, `account`, `verification`
-- **Profil & Privasi:** `user_profiles`, `user_consents`, `user_settings`, `user_activity_days`
-- **RIASEC:** `riasec_instruments`, `riasec_items`, `riasec_attempts`
-- **Personalization:** `personalization_snapshots`, `preparation_runs`, `preparation_steps`
-- **Karier & Skill:** `skills`, `career_catalog`, `career_skills`, `user_career_preferences`, `user_target_careers`, `career_recommendation_runs`, `career_recommendations`, `user_skill_progress`, `user_skill_evidence`, `roadmap_plans`, `roadmap_items`
-- **Learning Hub:** `learning_resources`, `user_learning_bookmarks`
-- **Interview & Evaluasi:** `question_bank`, `interview_sessions`, `interview_turns`, `interview_turn_attempts`, `turn_evaluations`
-- **Governance & Idempotency:** `model_manifests`, `rubric_versions`, `content_revisions`, `audit_logs`, `idempotency_records`
+- **Auth (`auth.ts`):** `user`, `session`, `account`, `verification`
+- **Profil, Pengaturan & Privasi (`profile.ts`):** `user_profiles`, `user_consents`, `user_settings`, `user_activity_days`
+- **Target, Sesi, Percakapan, Evaluasi & Laporan (`interview.ts`):**
+  - `interview_targets` (target posisi bebas, perusahaan opsional, JD opsional, bahasa, jenis wawancara)
+  - `interview_sessions` (status `created | in_progress | paused | completed | cancelled | failed`)
+  - `interview_turns` (mendukung pertanyaan adaptif/follow-up dari AI/ML maupun opsional `question_bank`)
+  - `interview_turn_attempts` (riwayat attempt & versi transkrip)
+  - `turn_evaluations` (penyimpanan hasil evaluasi & kutipan terverifikasi dari AI/ML)
+  - `interview_reports` (laporan wawancara per sesi)
+  - `question_bank` (opsional)
+- **Learning Management (`learning.ts`, `resources.ts`):** `learning_units`, `learning_lessons`, `user_lesson_progress`, `learning_resources`, `user_learning_bookmarks`
+- **Governance & Idempotency (`governance.ts`):** `model_manifests`, `rubric_versions`, `content_revisions`, `audit_logs`, `idempotency_records`
+
+*(Tabel legacy `riasec_*`, `career_*`, `skills`, `user_skill_*`, `roadmap_*`, `preparation_*` masih dipertahankan di database agar migrasi non-destruktif aman, namun tidak lagi digunakan pada alur API aktif.)*

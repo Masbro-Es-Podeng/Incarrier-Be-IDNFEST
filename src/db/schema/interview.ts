@@ -22,12 +22,38 @@ import {
   experienceLevelEnum,
   interviewModalityEnum,
   interviewSessionStatusEnum,
+  interviewSpeakerEnum,
   interviewTurnStatusEnum,
+  interviewTypeEnum,
   lifecycleStatusEnum,
   questionLevelEnum,
   questionTypeEnum,
+  reportStatusEnum,
   transcriptSourceEnum
 } from "./enums.js";
+
+export const interviewTargets = pgTable(
+  "interview_targets",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    targetRole: text("target_role").notNull(),
+    companyName: text("company_name"),
+    jobDescription: text("job_description"),
+    experienceLevel: experienceLevelEnum("experience_level").default("beginner").notNull(),
+    interviewLanguage: text("interview_language").default("id-ID").notNull(),
+    interviewType: interviewTypeEnum("interview_type").default("general").notNull(),
+    additionalContext: text("additional_context"),
+    isDefault: boolean("is_default").default(false).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
+  },
+  (table) => [
+    index("interview_targets_user_idx").on(table.userId, table.createdAt)
+  ]
+);
 
 export const questionBank = pgTable(
   "question_bank",
@@ -72,14 +98,21 @@ export const interviewSessions = pgTable(
     userId: text("user_id")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
-    careerId: uuid("career_id").references(() => careerCatalog.id, { onDelete: "restrict" }),
-    careerSlug: text("career_slug").notNull(),
+    careerId: uuid("career_id").references(() => careerCatalog.id, { onDelete: "set null" }),
+    careerSlug: text("career_slug"),
+    interviewTargetId: uuid("interview_target_id").references(() => interviewTargets.id, {
+      onDelete: "set null"
+    }),
     targetRole: text("target_role").notNull(),
+    companyName: text("company_name"),
+    jobDescription: text("job_description"),
+    interviewType: interviewTypeEnum("interview_type").default("general").notNull(),
+    additionalContext: text("additional_context"),
     experienceLevel: experienceLevelEnum("experience_level").notNull(),
     locale: text("locale").default("id-ID").notNull(),
     modality: interviewModalityEnum("modality").notNull(),
     totalQuestions: integer("total_questions").notNull(),
-    rubricVersion: text("rubric_version").notNull(),
+    rubricVersion: text("rubric_version"),
     modelManifestVersion: text("model_manifest_version"),
     personalizationSnapshotJson: jsonb("personalization_snapshot_json")
       .$type<Record<string, unknown>>()
@@ -90,14 +123,21 @@ export const interviewSessions = pgTable(
     startedAt: timestamp("started_at", { withTimezone: true }),
     pausedAt: timestamp("paused_at", { withTimezone: true }),
     completedAt: timestamp("completed_at", { withTimezone: true }),
+    cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+    failedAt: timestamp("failed_at", { withTimezone: true }),
+    failureReason: text("failure_reason"),
     lastActivityAt: timestamp("last_activity_at", { withTimezone: true }).defaultNow().notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
   },
   (table) => [
-    check("interview_sessions_total_questions_check", sql`total_questions in (3, 5)`),
+    check(
+      "interview_sessions_total_questions_check",
+      sql`total_questions >= 1 and total_questions <= 30`
+    ),
     uniqueIndex("interview_sessions_user_idempotency_uq").on(table.userId, table.idempotencyKey),
-    index("interview_sessions_user_idx").on(table.userId, table.createdAt)
+    index("interview_sessions_user_idx").on(table.userId, table.createdAt),
+    index("interview_sessions_user_status_idx").on(table.userId, table.status)
   ]
 );
 
@@ -109,15 +149,21 @@ export const interviewTurns = pgTable(
       .notNull()
       .references(() => interviewSessions.id, { onDelete: "cascade" }),
     turnOrder: integer("turn_order").notNull(),
-    questionId: uuid("question_id")
-      .notNull()
-      .references(() => questionBank.id, { onDelete: "restrict" }),
-    questionVersion: text("question_version").notNull(),
+    questionId: uuid("question_id").references(() => questionBank.id, { onDelete: "set null" }),
+    questionVersion: text("question_version"),
     questionText: text("question_text").notNull(),
+    speaker: interviewSpeakerEnum("speaker").default("interviewer").notNull(),
+    isFollowUp: boolean("is_follow_up").default(false).notNull(),
+    parentTurnId: uuid("parent_turn_id"),
     probesJson: jsonb("probes_json").$type<string[]>().default([]).notNull(),
     competencyTagsJson: jsonb("competency_tags_json").$type<string[]>().default([]).notNull(),
-    questionType: questionTypeEnum("question_type").notNull(),
-    level: questionLevelEnum("level").notNull(),
+    questionType: questionTypeEnum("question_type").default("experience").notNull(),
+    level: questionLevelEnum("level").default("entry").notNull(),
+    integrationMetadataJson: jsonb("integration_metadata_json")
+      .$type<Record<string, unknown>>()
+      .default({})
+      .notNull(),
+    errorCode: text("error_code"),
     status: interviewTurnStatusEnum("status").default("pending").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
@@ -217,14 +263,18 @@ export const turnEvaluations = pgTable(
       .default([])
       .notNull(),
     missingAspectsJson: jsonb("missing_aspects_json").$type<string[]>().default([]).notNull(),
+    strengthsJson: jsonb("strengths_json").$type<string[]>().default([]).notNull(),
+    weaknessesJson: jsonb("weaknesses_json").$type<string[]>().default([]).notNull(),
     improvementTipsJson: jsonb("improvement_tips_json").$type<string[]>().default([]).notNull(),
     improvedExample: text("improved_example"),
     feedbackJson: jsonb("feedback_json").$type<Record<string, unknown>>().default({}).notNull(),
+    starAnalysisJson: jsonb("star_analysis_json").$type<Record<string, unknown> | null>(),
     sufficiencyReasonsJson: jsonb("sufficiency_reasons_json").$type<string[]>().default([]).notNull(),
     extractionJson: jsonb("extraction_json").$type<Record<string, unknown>>(),
     evaluatorSource: text("evaluator_source").notNull(),
     extractionStatus: text("extraction_status"),
-    rubricVersion: text("rubric_version").notNull(),
+    evaluationVersion: text("evaluation_version"),
+    rubricVersion: text("rubric_version"),
     modelManifestVersion: text("model_manifest_version"),
     promptVersion: text("prompt_version"),
     transcriptVersion: integer("transcript_version").notNull(),
@@ -244,6 +294,53 @@ export const turnEvaluations = pgTable(
     index("turn_evaluations_attempt_idx").on(table.attemptId, table.createdAt),
     index("turn_evaluations_session_idx").on(table.sessionId),
     index("turn_evaluations_user_idx").on(table.userId)
+  ]
+);
+
+export const interviewReports = pgTable(
+  "interview_reports",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sessionId: uuid("session_id")
+      .notNull()
+      .unique()
+      .references(() => interviewSessions.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    targetRole: text("target_role").notNull(),
+    status: reportStatusEnum("status").default("pending").notNull(),
+    overallScore: real("overall_score"),
+    dimensionScoresJson: jsonb("dimension_scores_json")
+      .$type<Record<string, number | null>>()
+      .default({})
+      .notNull(),
+    strengthsJson: jsonb("strengths_json").$type<string[]>().default([]).notNull(),
+    weaknessesJson: jsonb("weaknesses_json").$type<string[]>().default([]).notNull(),
+    improvementSuggestionsJson: jsonb("improvement_suggestions_json")
+      .$type<string[]>()
+      .default([])
+      .notNull(),
+    summaryText: text("summary_text"),
+    starAnalysisJson: jsonb("star_analysis_json").$type<Record<string, unknown> | null>(),
+    evidenceHighlightsJson: jsonb("evidence_highlights_json")
+      .$type<Array<Record<string, unknown>>>()
+      .default([])
+      .notNull(),
+    evaluationVersion: text("evaluation_version"),
+    rubricVersion: text("rubric_version"),
+    modelManifestVersion: text("model_manifest_version"),
+    source: text("source").default("ai_service").notNull(),
+    generatedAt: timestamp("generated_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
+  },
+  (table) => [
+    check(
+      "interview_reports_overall_score_check",
+      sql`overall_score is null or (overall_score >= 0 and overall_score <= 100)`
+    ),
+    index("interview_reports_user_idx").on(table.userId, table.createdAt)
   ]
 );
 
