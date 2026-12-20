@@ -155,6 +155,7 @@ async function buildSessionReport(userId: string, sessionId: string) {
       turn_order: turn.turnOrder,
       speaker: turn.speaker,
       is_follow_up: turn.isFollowUp,
+      parent_turn_id: turn.parentTurnId,
       question_version: turn.questionVersion,
       question_text: turn.questionText,
       question_type: turn.questionType,

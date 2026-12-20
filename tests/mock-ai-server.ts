@@ -21,6 +21,7 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
     const supportedPaths = new Set([
       "/internal/v1/evidence-extractions",
       "/internal/v1/interview/questions",
+      "/internal/v1/interview/next-question",
       "/internal/v1/interview/reports"
     ]);
 
@@ -52,6 +53,114 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
       }
 
       const requestId = String(body.request_id ?? "mock-req");
+
+      if (req.url === "/internal/v1/interview/next-question") {
+        const ctx = (body.interview_context ?? {}) as Record<string, unknown>;
+        const targetRole = String(ctx.target_role ?? "Kandidat");
+        const additionalContext = String(ctx.additional_context ?? "");
+        const history = Array.isArray(body.conversation_history)
+          ? (body.conversation_history as Array<Record<string, unknown>>)
+          : [];
+        const currentCount = Number(body.current_question_count ?? history.length);
+
+        if (additionalContext.includes("[[MOCK_NEXT_Q_UNREACHABLE]]")) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({ error: { code: "UNAVAILABLE", message: "AI unavailable" } })
+          );
+          return;
+        }
+
+        if (additionalContext.includes("[[MOCK_NEXT_Q_INVALID]]")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ request_id: requestId, wrong_shape: true }));
+          return;
+        }
+
+        if (additionalContext.includes("[[MOCK_NEXT_Q_BAD_PARENT]]")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              request_id: requestId,
+              question: {
+                question_text: "Pertanyaan lanjutan dengan parent invalid.",
+                question_type: "experience",
+                level: "entry",
+                competency_tags: ["problem_solving"],
+                probes: [],
+                is_follow_up: true,
+                parent_turn_id: "00000000-0000-4000-8000-000000000099",
+                question_version: "mock-adaptive-q-v1"
+              },
+              prompt_version: "mock-adaptive-prompt-v1",
+              model_manifest_version: "mock-ai-model-v1"
+            })
+          );
+          return;
+        }
+
+        if (additionalContext.includes("[[MOCK_NEXT_Q_SLOW]]")) {
+          setTimeout(() => {
+            if (res.writableEnded) return;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                request_id: requestId,
+                question: {
+                  question_text: `[Mock Adaptive Q${currentCount + 1}] Ceritakan tantangan utama sebagai ${targetRole}.`,
+                  question_type: currentCount === 0 ? "introduction" : "experience",
+                  level: "entry",
+                  competency_tags: ["star"],
+                  probes: ["Apa hasil yang dicapai?"],
+                  is_follow_up: false,
+                  parent_turn_id: null,
+                  question_version: "mock-adaptive-q-v1"
+                },
+                prompt_version: "mock-adaptive-prompt-v1",
+                model_manifest_version: "mock-ai-model-v1"
+              })
+            );
+          }, 250);
+          return;
+        }
+
+        const lastTurn = history[history.length - 1];
+        const wantsFollowUp =
+          history.length > 0 &&
+          (currentCount === 1 || lastTurn?.evaluation_status === "INSUFFICIENT_EVIDENCE");
+
+        const questionText =
+          history.length === 0
+            ? `[Mock Adaptive Q1] Perkenalkan dirimu dan ceritakan motivasi melamar sebagai ${targetRole}.`
+            : wantsFollowUp
+              ? `[Mock Adaptive Follow-Up Q${currentCount + 1}] Bisa jelaskan lebih spesifik hasil terukur dari langkah yang kamu sebutkan sebelumnya?`
+              : `[Mock Adaptive Q${currentCount + 1}] Ceritakan pengalaman kolaborasi atau pemecahan masalah lain yang relevan untuk ${targetRole}.`;
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            request_id: requestId,
+            question: {
+              question_text: questionText,
+              question_type:
+                history.length === 0
+                  ? "introduction"
+                  : wantsFollowUp
+                    ? "experience"
+                    : "problem_solving",
+              level: "entry",
+              competency_tags: wantsFollowUp ? ["result", "star"] : ["problem_solving"],
+              probes: ["Apa tindakan spesifikmu?", "Bagaimana hasilnya diukur?"],
+              is_follow_up: wantsFollowUp,
+              parent_turn_id: wantsFollowUp ? String(lastTurn?.turn_id ?? "") || null : null,
+              question_version: "mock-adaptive-q-v1"
+            },
+            prompt_version: "mock-adaptive-prompt-v1",
+            model_manifest_version: "mock-ai-model-v1"
+          })
+        );
+        return;
+      }
 
       if (req.url === "/internal/v1/interview/questions") {
         const total = Math.min(Math.max(Number(body.total_questions ?? 3), 1), 10);

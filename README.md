@@ -57,7 +57,7 @@ npm run mock:ai
   - `interview-targets/` — `/interview-targets` (target posisi dinamis)
   - `interview/` — `/interview/sessions`, turns, attempts, transcript, submit & retry evaluasi
   - `reports/` — `/reports`, `/reports/:id`, `/interview/sessions/:id/report`
-  - `learning/` — `/learning/units`, `/learning/lessons`, `/learning/progress`, `/learning-resources`
+  - `learning/` — `/learning/path`, `/learning/worlds`, `/learning/lessons`, `/learning/runs`, `/learning/history`, `/learning/continue`, `/learning/progress`, serta endpoint legacy `/learning/units` dan `/learning-resources` untuk kompatibilitas
   - `progress/` — `/progress`, `/progress/summary`, `/dashboard`, `/progress/interviews`, `/progress/learning`, `/progress/activity`
   - `settings/` — `/settings`
   - `consent/` — `/consents`

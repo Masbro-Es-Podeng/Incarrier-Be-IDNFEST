@@ -10,7 +10,12 @@ import {
   interviewTurns,
   turnEvaluations
 } from "../../db/schema/interview.js";
-import { userLearningBookmarks, userLessonProgress } from "../../db/schema/learning.js";
+import {
+  learningActivityAttempts,
+  learningLessonRuns,
+  userLearningBookmarks,
+  userLessonProgress
+} from "../../db/schema/learning.js";
 import {
   userActivityDays,
   userConsents,
@@ -61,6 +66,8 @@ privacyRoutes.get("/privacy/export", async (c) => {
     reports,
     bookmarks,
     lessonProgress,
+    learningRuns,
+    learningAttempts,
     activityDays
   ] = await Promise.all([
     db
@@ -110,6 +117,16 @@ privacyRoutes.get("/privacy/export", async (c) => {
       .where(eq(userLessonProgress.userId, authUser.id)),
     db
       .select()
+      .from(learningLessonRuns)
+      .where(eq(learningLessonRuns.userId, authUser.id))
+      .orderBy(desc(learningLessonRuns.createdAt)),
+    db
+      .select()
+      .from(learningActivityAttempts)
+      .where(eq(learningActivityAttempts.userId, authUser.id))
+      .orderBy(asc(learningActivityAttempts.createdAt)),
+    db
+      .select()
       .from(userActivityDays)
       .where(eq(userActivityDays.userId, authUser.id))
   ]);
@@ -148,6 +165,8 @@ privacyRoutes.get("/privacy/export", async (c) => {
     interview_reports: reports,
     learning_bookmarks: bookmarks,
     lesson_progress: lessonProgress,
+    learning_lesson_runs: learningRuns,
+    learning_activity_attempts: learningAttempts,
     activity_days: activityDays
   });
 });

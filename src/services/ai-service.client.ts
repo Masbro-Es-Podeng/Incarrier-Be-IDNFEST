@@ -148,6 +148,97 @@ export const aiGenerateQuestionsResponseSchema = z
   })
   .strict();
 
+export const aiConversationHistoryItemSchema = z
+  .object({
+    turn_id: z.string().min(1),
+    turn_order: z.number().int().positive(),
+    question_text: z.string().min(1),
+    question_type: z.string().min(1),
+    is_follow_up: z.boolean(),
+    parent_turn_id: z.string().nullable(),
+    transcript: z.string().nullable(),
+    evaluation_status: z.string().nullable(),
+    evaluation_summary: z.string().nullable(),
+    overall_score: z.number().min(0).max(100).nullable(),
+    missing_aspects: z.array(z.string()),
+    relevant_evidence: z.array(
+      z
+        .object({
+          dimension: z.string().min(1),
+          quote: z.string().min(1),
+          rationale: z.string().nullable()
+        })
+        .strict()
+    )
+  })
+  .strict();
+
+/**
+ * Proposed contract for adaptive single-question generation (AI/ML FastAPI).
+ * Requires confirmation and implementation by the AI/ML team.
+ */
+export const aiNextQuestionRequestSchema = z
+  .object({
+    request_id: z.string().min(1),
+    session_id: z.string().min(1),
+    locale: z.string().min(2),
+    max_questions: z.number().int().min(1).max(30),
+    current_question_count: z.number().int().min(0).max(30),
+    interview_context: z
+      .object({
+        target_role: z.string().min(1),
+        company_name: z.string().nullable(),
+        job_description: z.string().nullable(),
+        experience_level: z.string().min(1),
+        interview_type: z.string().min(1),
+        additional_context: z.string().nullable()
+      })
+      .strict(),
+    candidate_profile: z
+      .object({
+        education_context: z.string().nullable(),
+        major: z.string().nullable(),
+        work_experience: z.string().nullable(),
+        organization_experience: z.string().nullable(),
+        project_experience: z.string().nullable(),
+        highlighted_skills: z.array(z.string())
+      })
+      .strict(),
+    conversation_history: z.array(aiConversationHistoryItemSchema)
+  })
+  .strict();
+
+export const aiNextQuestionItemSchema = z
+  .object({
+    question_text: z.string().trim().min(1),
+    question_type: z.enum([
+      "introduction",
+      "motivation",
+      "experience",
+      "problem_solving",
+      "collaboration",
+      "communication",
+      "ethics_safety",
+      "situational"
+    ]),
+    level: z.enum(["entry", "junior", "intermediate", "senior"]),
+    competency_tags: z.array(z.string().trim().min(1)),
+    probes: z.array(z.string().trim().min(1)),
+    is_follow_up: z.boolean(),
+    parent_turn_id: z.string().uuid().nullable().optional(),
+    question_version: z.string().min(1).nullable().optional()
+  })
+  .strict();
+
+export const aiNextQuestionResponseSchema = z
+  .object({
+    request_id: z.string().min(1),
+    question: aiNextQuestionItemSchema,
+    prompt_version: z.string().min(1).nullable().optional(),
+    model_manifest_version: z.string().min(1).nullable().optional()
+  })
+  .strict();
+
 export const aiSessionReportRequestSchema = z
   .object({
     request_id: z.string().min(1),
@@ -189,6 +280,9 @@ export type AiEvidenceExtractionRequest = z.infer<typeof aiEvidenceExtractionReq
 export type AiEvidenceExtractionResponse = z.infer<typeof aiEvidenceExtractionResponseSchema>;
 export type AiGenerateQuestionsRequest = z.infer<typeof aiGenerateQuestionsRequestSchema>;
 export type AiGenerateQuestionsResponse = z.infer<typeof aiGenerateQuestionsResponseSchema>;
+export type AiConversationHistoryItem = z.infer<typeof aiConversationHistoryItemSchema>;
+export type AiNextQuestionRequest = z.infer<typeof aiNextQuestionRequestSchema>;
+export type AiNextQuestionResponse = z.infer<typeof aiNextQuestionResponseSchema>;
 export type AiSessionReportRequest = z.infer<typeof aiSessionReportRequestSchema>;
 export type AiSessionReportResponse = z.infer<typeof aiSessionReportResponseSchema>;
 
@@ -380,8 +474,28 @@ export async function evaluateEvidenceWithAi(
 }
 
 /**
- * Proposed contract for AI/ML-driven interview question generation.
- * Requires alignment with the AI/ML FastAPI service.
+ * Proposed contract for adaptive single-turn interview question generation.
+ * Calls POST /internal/v1/interview/next-question on the AI/ML FastAPI service.
+ * Must be confirmed and implemented by the AI/ML team.
+ */
+export async function generateNextQuestionWithAi(
+  input: AiNextQuestionRequest,
+  metadata: { requestId: string; idempotencyKey: string },
+  options: AiServiceClientOptions = {}
+): Promise<AiNextQuestionResponse> {
+  return postToAiService({
+    path: "/internal/v1/interview/next-question",
+    requestSchema: aiNextQuestionRequestSchema,
+    responseSchema: aiNextQuestionResponseSchema,
+    input,
+    metadata,
+    options
+  });
+}
+
+/**
+ * @deprecated Legacy batch question generation contract kept for reference/compatibility only.
+ * New adaptive interview sessions use generateNextQuestionWithAi().
  */
 export async function generateQuestionsWithAi(
   input: AiGenerateQuestionsRequest,
