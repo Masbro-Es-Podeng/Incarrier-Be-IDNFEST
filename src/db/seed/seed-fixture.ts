@@ -17,8 +17,15 @@ import { seedMasterData } from "./seed.js";
  * or official ESCO/O*NET datasets (OD-07).
  */
 export async function seedFixtureData() {
-  if (process.env.NODE_ENV === "production") {
+  const nodeEnv = process.env.NODE_ENV ?? "development";
+  if (nodeEnv === "production") {
     throw new Error("Refusing to run fixture seeder in production environment.");
+  }
+  if (nodeEnv !== "test" && process.env.ALLOW_DEV_FIXTURE_SEED !== "true") {
+    throw new Error(
+      "Refusing to seed test fixtures into non-test database. " +
+        "Set NODE_ENV=test (automated tests) or ALLOW_DEV_FIXTURE_SEED=true explicitly on an isolated development database."
+    );
   }
 
   await seedMasterData();

@@ -8,6 +8,8 @@ import {
   type AiEvidenceExtractionResponse
 } from "../src/services/ai-service.client.js";
 import { roundTo } from "../src/lib/math.js";
+import { createMockAiServer } from "./mock-ai-server.js";
+import { seedFixtureData } from "../src/db/seed/seed-fixture.js";
 
 describe("Unit Tests — Math Utility", () => {
   it("rounds numbers accurately", () => {
@@ -214,5 +216,89 @@ describe("Unit Tests — AI Service Client", () => {
       { baseUrl: "http://localhost:8000", apiKey: "secret", fetchImpl: reportFetch }
     );
     expect(rRes.overall_score).toBe(88);
+  });
+
+  it("throws AI_SERVICE_NOT_CONFIGURED when base URL or API key is missing", async () => {
+    const prevUrl = process.env.AI_SERVICE_BASE_URL;
+    const prevKey = process.env.AI_SERVICE_API_KEY;
+    try {
+      delete process.env.AI_SERVICE_BASE_URL;
+      delete process.env.AI_SERVICE_API_KEY;
+
+      await expect(
+        evaluateEvidenceWithAi(
+          { ...validRequest, dimensions: [...validRequest.dimensions] },
+          { requestId: "r-nc-1", idempotencyKey: "k-nc-1" }
+        )
+      ).rejects.toMatchObject({ code: "AI_SERVICE_NOT_CONFIGURED", retryable: false });
+
+      await expect(
+        evaluateEvidenceWithAi(
+          { ...validRequest, dimensions: [...validRequest.dimensions] },
+          { requestId: "r-nc-2", idempotencyKey: "k-nc-2" },
+          { baseUrl: "", apiKey: "secret" }
+        )
+      ).rejects.toMatchObject({ code: "AI_SERVICE_NOT_CONFIGURED", retryable: false });
+
+      await expect(
+        evaluateEvidenceWithAi(
+          { ...validRequest, dimensions: [...validRequest.dimensions] },
+          { requestId: "r-nc-3", idempotencyKey: "k-nc-3" },
+          { baseUrl: "http://127.0.0.1:9999", apiKey: "" }
+        )
+      ).rejects.toMatchObject({ code: "AI_SERVICE_NOT_CONFIGURED", retryable: false });
+    } finally {
+      if (prevUrl !== undefined) process.env.AI_SERVICE_BASE_URL = prevUrl;
+      if (prevKey !== undefined) process.env.AI_SERVICE_API_KEY = prevKey;
+    }
+  });
+
+  it("maps network failure to AI_SERVICE_UNREACHABLE", async () => {
+    const failFetch = (async () => {
+      throw new TypeError("fetch failed");
+    }) as unknown as typeof fetch;
+
+    await expect(
+      evaluateEvidenceWithAi(
+        { ...validRequest, dimensions: [...validRequest.dimensions] },
+        { requestId: "r-unreach", idempotencyKey: "k-unreach" },
+        {
+          baseUrl: "http://127.0.0.1:9999",
+          apiKey: "secret",
+          maxRetries: 0,
+          fetchImpl: failFetch
+        }
+      )
+    ).rejects.toMatchObject({ code: "AI_SERVICE_UNREACHABLE", retryable: true });
+  });
+});
+
+describe("Unit Tests — Mock AI & Fixture Isolation Guards", () => {
+  it("refuses to create Mock AI server in production", () => {
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = "production";
+      expect(() => createMockAiServer()).toThrow(/forbidden in production/i);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it("refuses to run fixture seeder in production or unflagged development", async () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevAllow = process.env.ALLOW_DEV_FIXTURE_SEED;
+    try {
+      process.env.NODE_ENV = "production";
+      delete process.env.ALLOW_DEV_FIXTURE_SEED;
+      await expect(seedFixtureData()).rejects.toThrow(/production/i);
+
+      process.env.NODE_ENV = "development";
+      delete process.env.ALLOW_DEV_FIXTURE_SEED;
+      await expect(seedFixtureData()).rejects.toThrow(/ALLOW_DEV_FIXTURE_SEED/i);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      if (prevAllow !== undefined) process.env.ALLOW_DEV_FIXTURE_SEED = prevAllow;
+      else delete process.env.ALLOW_DEV_FIXTURE_SEED;
+    }
   });
 });

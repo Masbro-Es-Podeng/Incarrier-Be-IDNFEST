@@ -24,7 +24,7 @@ const envSchema = z.object({
   AUTH_REQUIRE_EMAIL_VERIFICATION: booleanString.optional(),
   EMAIL_DELIVERY: z.enum(["dev_outbox", "disabled"]).optional(),
 
-  AI_SERVICE_BASE_URL: z.string().url().default("http://localhost:8000"),
+  AI_SERVICE_BASE_URL: z.string().url().optional().or(z.literal("")),
   AI_SERVICE_API_KEY: z.string().optional().or(z.literal("")),
   AI_SERVICE_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
   AI_SERVICE_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
@@ -71,4 +71,8 @@ export const corsOrigins = env.CORS_ORIGINS.split(",")
 
 export const googleOAuthConfigured = Boolean(
   env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
+);
+
+export const aiServiceConfigured = Boolean(
+  env.AI_SERVICE_BASE_URL?.trim() && env.AI_SERVICE_API_KEY?.trim()
 );

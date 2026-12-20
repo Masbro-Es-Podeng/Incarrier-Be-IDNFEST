@@ -6,6 +6,9 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
  * Simulates the external FastAPI AI/ML service contract for testing.
  */
 export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("Mock AI server is strictly forbidden in production.");
+  }
   const expectedKey = options.expectedApiKey ?? process.env.AI_SERVICE_API_KEY ?? "test-ai-key";
 
   return createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -257,6 +260,10 @@ if (
   import.meta.url === `file://${process.argv[1]?.replace(/\\/g, "/")}` ||
   process.argv[1]?.endsWith("mock-ai-server.ts")
 ) {
+  if (process.env.NODE_ENV === "production") {
+    console.error("[MOCK AI SERVER] Refusing to start in production environment.");
+    process.exit(1);
+  }
   const port = Number(process.env.MOCK_AI_PORT ?? 8000);
   const server = createMockAiServer();
   server.listen(port, () => {
