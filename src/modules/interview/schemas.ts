@@ -29,16 +29,23 @@ export const createSessionSchema = z
     additional_context: z.string().trim().max(4000).nullable().optional(),
     modality: z.enum(["voice", "text"]).default("text"),
     total_questions: z.number().int().min(1).max(30).default(5),
-    question_source: z.enum(["auto", "ai", "question_bank", "deferred"]).default("auto"),
+    /**
+     * @deprecated New sessions are always AI-only adaptive and ignore this field.
+     * "question_bank" is no longer accepted for new user sessions.
+     */
+    question_source: z.enum(["auto", "ai", "deferred", "ai_adaptive"]).optional(),
     auto_start: z.boolean().default(false)
   })
   .strict();
 
 export const startSessionSchema = z
   .object({
-    request_ai_questions: z.boolean().default(false)
+    /** @deprecated Ignored for adaptive sessions; questions are requested via POST /next-question. */
+    request_ai_questions: z.boolean().optional()
   })
   .strict();
+
+export const nextQuestionSchema = z.object({}).strict();
 
 export const createTurnSchema = z
   .object({

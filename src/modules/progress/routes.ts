@@ -8,8 +8,6 @@ import {
   turnEvaluations
 } from "../../db/schema/interview.js";
 import {
-  learningLessons,
-  learningUnits,
   userLearningBookmarks,
   userLessonProgress
 } from "../../db/schema/learning.js";
@@ -17,6 +15,7 @@ import { userActivityDays, userProfiles } from "../../db/schema/profile.js";
 import { getAuthUser, jsonData } from "../../lib/http.js";
 import { roundTo } from "../../lib/math.js";
 import { requireAuth } from "../../middleware/auth.js";
+import { getLearningOverview } from "../learning/service.js";
 import { getRoutingState } from "../../services/routing-state.js";
 import type { AppEnv } from "../../types/app.js";
 
@@ -46,8 +45,7 @@ async function buildProgressSnapshot(userId: string) {
     activityRows,
     bookmarkRows,
     lessonProgressRows,
-    publishedUnits,
-    publishedLessons
+    learningOverview
   ] = await Promise.all([
     getRoutingState(userId),
     db.select().from(userProfiles).where(eq(userProfiles.userId, userId)).limit(1),
@@ -90,15 +88,12 @@ async function buildProgressSnapshot(userId: string) {
       })
       .from(userLessonProgress)
       .where(eq(userLessonProgress.userId, userId)),
-    db
-      .select({ id: learningUnits.id })
-      .from(learningUnits)
-      .where(eq(learningUnits.lifecycleStatus, "published")),
-    db
-      .select({ id: learningLessons.id })
-      .from(learningLessons)
-      .where(eq(learningLessons.lifecycleStatus, "published"))
+    getLearningOverview(userId)
   ]);
+
+  const resourcesBookmarkedCount = bookmarkRows.filter((b) => b.isBookmarked).length;
+  const resourcesCompletedCount = bookmarkRows.filter((b) => b.isCompleted).length;
+  const learningStats = learningOverview.stats;
 
   const profile = profileRows[0] ?? null;
   const reportBySession = new Map(reports.map((r) => [r.sessionId, r]));
@@ -195,18 +190,25 @@ async function buildProgressSnapshot(userId: string) {
     interview_history: history,
     recent_sessions: history.slice(0, 5),
     learning_stats: {
-      available_units: publishedUnits.length,
-      available_lessons: publishedLessons.length,
-      lessons_completed: lessonProgressRows.filter((l) => l.isCompleted).length,
-      lessons_in_progress: lessonProgressRows.filter(
-        (l) => !l.isCompleted && l.progressPercent > 0
-      ).length,
-      resources_bookmarked: bookmarkRows.filter((b) => b.isBookmarked).length,
-      resources_completed: bookmarkRows.filter((b) => b.isCompleted).length,
+      total_worlds: learningStats.total_worlds,
+      total_lessons: learningStats.total_lessons,
+      total_activities: learningStats.total_activities,
+      lessons_completed: learningStats.lessons_completed,
+      lessons_in_progress: learningStats.lessons_in_progress,
+      lessons_not_started: learningStats.lessons_not_started,
+      worlds_completed: learningStats.worlds_completed,
+      progress_percent: learningStats.progress_percent,
+      total_runs: learningStats.total_runs,
+      resources_bookmarked: resourcesBookmarkedCount,
+      resources_completed: resourcesCompletedCount,
       // Keep aliases for backward compatibility with older clients
-      bookmarked: bookmarkRows.filter((b) => b.isBookmarked).length,
-      completed: bookmarkRows.filter((b) => b.isCompleted).length
+      available_units: learningStats.total_worlds,
+      available_lessons: learningStats.total_lessons,
+      bookmarked: resourcesBookmarkedCount,
+      completed: resourcesCompletedCount
     },
+    learning_continue: learningOverview.continue,
+    recent_learning_activity: learningOverview.recent_activity,
     private_streak: {
       current_streak_days: currentStreakDays,
       active_days_total: activityRows.length,
@@ -218,6 +220,7 @@ async function buildProgressSnapshot(userId: string) {
     is_empty_state:
       sessions.length === 0 &&
       targets.length === 0 &&
+      learningStats.total_runs === 0 &&
       lessonProgressRows.length === 0 &&
       bookmarkRows.length === 0
   };

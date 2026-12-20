@@ -15,8 +15,9 @@ import { recordActivity } from "../../services/activity.js";
 import {
   AiServiceError,
   evaluateEvidenceWithAi,
-  generateQuestionsWithAi,
+  generateNextQuestionWithAi,
   generateSessionReportWithAi,
+  type AiConversationHistoryItem,
   type AiEvidenceExtractionResponse
 } from "../../services/ai-service.client.js";
 import { writeAuditLog } from "../../services/audit.js";
@@ -39,15 +40,23 @@ import {
   listAttemptsBySessionForUser,
   listEvaluationsByAttemptForUser,
   listEvaluationsBySessionForUser,
-  listPublishedQuestions,
   listSessionsByUser,
   listTurnsBySession,
+  lockSessionForUpdate,
   type AttemptRow,
   type EvaluationRow,
   type SessionRow,
   type TurnRow
 } from "./repository.js";
 import type { CreateAttemptInput, CreateSessionInput, CreateTurnInput } from "./schemas.js";
+
+function resolveInterviewMode(s: SessionRow): "adaptive" | "legacy_batch" {
+  return s.personalizationSnapshotJson?.interview_mode === "adaptive"
+    ? "adaptive"
+    : "legacy_batch";
+}
+
+const activeNextQuestionSessions = new Set<string>();
 
 export function formatSessionSummary(s: SessionRow) {
   return {
@@ -63,6 +72,7 @@ export function formatSessionSummary(s: SessionRow) {
     additional_context: s.additionalContext,
     modality: s.modality,
     total_questions: s.totalQuestions,
+    interview_mode: resolveInterviewMode(s),
     rubric_version: s.rubricVersion,
     model_manifest_version: s.modelManifestVersion,
     status: s.status,
@@ -381,107 +391,9 @@ export async function createInterviewSession(
     findUserProfile(userId)
   ]);
 
-  let seedQuestions: Array<{
-    questionId: string | null;
-    questionVersion: string | null;
-    questionText: string;
-    probes: string[];
-    competencyTags: string[];
-    questionType: TurnRow["questionType"];
-    level: TurnRow["level"];
-    isFollowUp: boolean;
-    integrationMetadata: Record<string, unknown>;
-  }> = [];
-
-  let questionGenerationStatus: "populated" | "pending" = "pending";
-
-  if (body.question_source === "ai") {
-    try {
-      const aiRes = await generateQuestionsWithAi(
-        {
-          request_id: context.requestId,
-          session_id: "pending",
-          target_role: targetRole,
-          company_name: companyName,
-          job_description: jobDescription,
-          experience_level: experienceLevel,
-          interview_type: interviewType,
-          locale,
-          total_questions: body.total_questions,
-          additional_context: additionalContext,
-          candidate_profile: userProfile
-            ? {
-                education_context: userProfile.educationContext,
-                major: userProfile.major,
-                work_experience: userProfile.workExperience,
-                organization_experience: userProfile.organizationExperience,
-                project_experience: userProfile.projectExperience,
-                highlighted_skills: userProfile.highlightedSkills
-              }
-            : undefined
-        },
-        {
-          requestId: context.requestId,
-          idempotencyKey: context.idempotencyKey ?? `gen-q-${context.requestId}`
-        }
-      );
-
-      seedQuestions = aiRes.questions.slice(0, body.total_questions).map((q) => ({
-        questionId: null,
-        questionVersion: q.question_version ?? null,
-        questionText: q.question_text,
-        probes: q.probes,
-        competencyTags: q.competency_tags,
-        questionType: q.question_type,
-        level: q.level,
-        isFollowUp: q.is_follow_up,
-        integrationMetadata: {
-          source: "ai_service",
-          prompt_version: aiRes.prompt_version ?? null,
-          model_manifest_version: aiRes.model_manifest_version ?? null
-        }
-      }));
-      questionGenerationStatus = "populated";
-    } catch (error) {
-      const aiErr =
-        error instanceof AiServiceError
-          ? error
-          : new AiServiceError("AI_SERVICE_UNREACHABLE", "AI question generation failed.", 503, true);
-      throw new AppError(aiErr.code, aiErr.statusCode ?? 503, aiErr.message, {
-        retryable: aiErr.retryable
-      });
-    }
-  } else if (body.question_source === "question_bank" || body.question_source === "auto") {
-    const published = await listPublishedQuestions(locale);
-    const roleFiltered = body.career_slug
-      ? published.filter((q) => q.careerSlug === body.career_slug)
-      : [];
-    const generalQuestions = published.filter((q) => q.careerSlug === null);
-    const selected = [...roleFiltered, ...generalQuestions].slice(0, body.total_questions);
-
-    if (selected.length >= body.total_questions) {
-      seedQuestions = selected.map((q) => ({
-        questionId: q.id,
-        questionVersion: `${q.questionCode}-v${q.version}`,
-        questionText: q.questionText,
-        probes: q.probesJson,
-        competencyTags: q.competencyTagsJson,
-        questionType: q.questionType,
-        level: q.level,
-        isFollowUp: false,
-        integrationMetadata: { source: "question_bank" }
-      }));
-      questionGenerationStatus = "populated";
-    } else if (body.question_source === "question_bank") {
-      throw new AppError(
-        "INSUFFICIENT_QUESTION_BANK",
-        422,
-        `Not enough published questions in question_bank (${selected.length}/${body.total_questions}) for locale '${locale}'.`
-      );
-    }
-  }
-
-  const shouldStartImmediately = body.auto_start || seedQuestions.length > 0;
+  // All new sessions are AI-only adaptive: do NOT generate batch questions or read question_bank.
+  const questionGenerationStatus = "pending_adaptive" as const;
+  const shouldStartImmediately = body.auto_start;
   const initialStatus: SessionRow["status"] = shouldStartImmediately ? "in_progress" : "created";
 
   const created = await db.transaction(async (tx) => {
@@ -503,14 +415,18 @@ export async function createInterviewSession(
         totalQuestions: body.total_questions,
         rubricVersion,
         modelManifestVersion,
-        personalizationSnapshotJson: userProfile
-          ? {
-              user_category: userProfile.userCategory,
-              education_context: userProfile.educationContext,
-              major: userProfile.major,
-              highlighted_skills: userProfile.highlightedSkills
-            }
-          : {},
+        personalizationSnapshotJson: {
+          interview_mode: "adaptive",
+          question_source: "ai_adaptive",
+          ...(userProfile
+            ? {
+                user_category: userProfile.userCategory,
+                education_context: userProfile.educationContext,
+                major: userProfile.major,
+                highlighted_skills: userProfile.highlightedSkills
+              }
+            : {})
+        },
         status: initialStatus,
         idempotencyKey: context.idempotencyKey,
         startedAt: shouldStartImmediately ? now : null,
@@ -518,31 +434,6 @@ export async function createInterviewSession(
       })
       .returning();
     if (!session) throw new Error("Failed to create interview session.");
-
-    const turns: TurnRow[] = [];
-    for (let i = 0; i < seedQuestions.length; i += 1) {
-      const q = seedQuestions[i];
-      if (!q) continue;
-      const [turn] = await tx
-        .insert(interviewTurns)
-        .values({
-          sessionId: session.id,
-          turnOrder: i + 1,
-          questionId: q.questionId,
-          questionVersion: q.questionVersion,
-          questionText: q.questionText,
-          speaker: "interviewer",
-          isFollowUp: q.isFollowUp,
-          probesJson: q.probes,
-          competencyTagsJson: q.competencyTags,
-          questionType: q.questionType,
-          level: q.level,
-          integrationMetadataJson: q.integrationMetadata,
-          status: "pending"
-        })
-        .returning();
-      if (turn) turns.push(turn);
-    }
 
     if (context.idempotencyKey) {
       const check = await checkIdempotency(
@@ -580,6 +471,7 @@ export async function createInterviewSession(
           interview_type: interviewType,
           modality: body.modality,
           total_questions: body.total_questions,
+          interview_mode: "adaptive",
           question_generation_status: questionGenerationStatus
         },
         requestId: context.requestId
@@ -588,14 +480,15 @@ export async function createInterviewSession(
     );
     await recordActivity(userId, tx);
 
-    return { session, turns };
+    return { session, turns: [] as TurnRow[] };
   });
 
   return {
     status: 201 as const,
     data: {
       session: formatSessionSummary(created.session),
-      turns: created.turns.map(formatTurn),
+      turns: [],
+      interview_mode: "adaptive" as const,
       question_generation_status: questionGenerationStatus,
       voice_contract: {
         auto_open_mic: false,
@@ -650,7 +543,7 @@ export async function getSessionDetail(userId: string, sessionId: string) {
 export async function startInterviewSession(
   userId: string,
   sessionId: string,
-  options: { requestAiQuestions: boolean; requestId: string; actorRole: string }
+  _options: { requestId: string; actorRole: string }
 ) {
   const session = await findSessionByIdForUser(userId, sessionId);
   if (!session) {
@@ -664,80 +557,9 @@ export async function startInterviewSession(
     );
   }
 
+  // Starting a session transitions status to in_progress; it does NOT generate batch questions.
+  // Existing turns (for legacy batch sessions or resumed adaptive sessions) are preserved intact.
   const existingTurns = await listTurnsBySession(session.id);
-  let createdTurns: TurnRow[] = [];
-
-  if (options.requestAiQuestions && existingTurns.length === 0) {
-    const userProfile = await findUserProfile(userId);
-    try {
-      const aiRes = await generateQuestionsWithAi(
-        {
-          request_id: options.requestId,
-          session_id: session.id,
-          target_role: session.targetRole,
-          company_name: session.companyName,
-          job_description: session.jobDescription,
-          experience_level: session.experienceLevel,
-          interview_type: session.interviewType,
-          locale: session.locale,
-          total_questions: session.totalQuestions,
-          additional_context: session.additionalContext,
-          candidate_profile: userProfile
-            ? {
-                education_context: userProfile.educationContext,
-                major: userProfile.major,
-                work_experience: userProfile.workExperience,
-                organization_experience: userProfile.organizationExperience,
-                project_experience: userProfile.projectExperience,
-                highlighted_skills: userProfile.highlightedSkills
-              }
-            : undefined
-        },
-        {
-          requestId: options.requestId,
-          idempotencyKey: `start-${session.id}`
-        }
-      );
-
-      createdTurns = await db.transaction(async (tx) => {
-        const inserted: TurnRow[] = [];
-        for (const q of aiRes.questions.slice(0, session.totalQuestions)) {
-          const [turn] = await tx
-            .insert(interviewTurns)
-            .values({
-              sessionId: session.id,
-              turnOrder: q.turn_order,
-              questionId: null,
-              questionVersion: q.question_version ?? null,
-              questionText: q.question_text,
-              speaker: "interviewer",
-              isFollowUp: q.is_follow_up,
-              probesJson: q.probes,
-              competencyTagsJson: q.competency_tags,
-              questionType: q.question_type,
-              level: q.level,
-              integrationMetadataJson: {
-                source: "ai_service",
-                prompt_version: aiRes.prompt_version ?? null,
-                model_manifest_version: aiRes.model_manifest_version ?? null
-              },
-              status: "pending"
-            })
-            .returning();
-          if (turn) inserted.push(turn);
-        }
-        return inserted;
-      });
-    } catch (error) {
-      const aiErr =
-        error instanceof AiServiceError
-          ? error
-          : new AiServiceError("AI_SERVICE_UNREACHABLE", "AI question generation failed.", 503, true);
-      throw new AppError(aiErr.code, aiErr.statusCode ?? 503, aiErr.message, {
-        retryable: aiErr.retryable
-      });
-    }
-  }
 
   const now = new Date();
   const [updated] = await db
@@ -752,14 +574,392 @@ export async function startInterviewSession(
     .where(and(eq(interviewSessions.id, session.id), eq(interviewSessions.userId, userId)))
     .returning();
 
-  const turns = createdTurns.length > 0 ? createdTurns : existingTurns;
+  const resolved = updated ?? session;
+  const interviewMode = resolveInterviewMode(resolved);
 
   return {
-    session: formatSessionSummary(updated ?? session),
-    turns: turns.map(formatTurn),
-    question_generation_status: turns.length > 0 ? "populated" : "pending_ai",
+    session: formatSessionSummary(resolved),
+    turns: existingTurns.map(formatTurn),
+    interview_mode: interviewMode,
+    question_generation_status:
+      existingTurns.length > 0 ? ("populated" as const) : ("pending_adaptive" as const),
     auto_open_mic: false
   };
+}
+
+export async function generateNextAdaptiveQuestion(
+  userId: string,
+  sessionId: string,
+  options: {
+    idempotencyKey: string | null;
+    requestId: string;
+    actorRole: string;
+  }
+) {
+  const session = await findSessionByIdForUser(userId, sessionId);
+  if (!session) {
+    throw new AppError("SESSION_NOT_FOUND", 404, "Interview session was not found.");
+  }
+
+  const idemPayload = { session_id: session.id };
+  let requestHash: string | null = null;
+  if (options.idempotencyKey) {
+    const idemCheck = await checkIdempotency({
+      userId,
+      scope: "interview.next_question",
+      idempotencyKey: options.idempotencyKey,
+      payload: idemPayload
+    });
+    requestHash = idemCheck.requestHash;
+    if (idemCheck.hit && idemCheck.record.resourceId) {
+      const existingTurn = await findTurnByIdForSession(session.id, idemCheck.record.resourceId);
+      if (existingTurn) {
+        const allTurns = await listTurnsBySession(session.id);
+        return {
+          status: 200 as const,
+          data: {
+            completed: false,
+            reason: null,
+            turn: formatTurn(existingTurn),
+            question_count: allTurns.length,
+            max_questions: session.totalQuestions,
+            remaining_questions: Math.max(0, session.totalQuestions - allTurns.length),
+            idempotent_replay: true
+          }
+        };
+      }
+    }
+  }
+
+  if (["completed", "cancelled", "failed"].includes(session.status)) {
+    throw new AppError(
+      "INVALID_SESSION_TRANSITION",
+      409,
+      `Cannot generate next question for a session in '${session.status}' status.`
+    );
+  }
+  if (session.status === "created") {
+    throw new AppError(
+      "INVALID_SESSION_STATE",
+      409,
+      "Start the interview session before requesting the first question."
+    );
+  }
+  if (session.status === "paused") {
+    throw new AppError(
+      "INVALID_SESSION_STATE",
+      409,
+      "Resume the interview session before requesting the next question."
+    );
+  }
+
+  if (activeNextQuestionSessions.has(session.id)) {
+    throw new AppError(
+      "QUESTION_GENERATION_IN_PROGRESS",
+      409,
+      "Next question generation is already in progress for this session.",
+      { retryable: true }
+    );
+  }
+
+  activeNextQuestionSessions.add(session.id);
+  try {
+    const [existingTurns, attempts, evaluations, userProfile] = await Promise.all([
+      listTurnsBySession(session.id),
+      listAttemptsBySessionForUser(session.id, userId),
+      listEvaluationsBySessionForUser(session.id, userId),
+      findUserProfile(userId)
+    ]);
+
+    if (existingTurns.length >= session.totalQuestions) {
+      return {
+        status: 200 as const,
+        data: {
+          completed: true,
+          reason: "MAX_QUESTIONS_REACHED" as const,
+          turn: null,
+          question_count: existingTurns.length,
+          max_questions: session.totalQuestions,
+          remaining_questions: 0,
+          idempotent_replay: false
+        }
+      };
+    }
+
+    const attemptsByTurn = new Map<string, AttemptRow[]>();
+    for (const att of attempts) {
+      const list = attemptsByTurn.get(att.turnId) ?? [];
+      list.push(att);
+      attemptsByTurn.set(att.turnId, list);
+    }
+
+    const evalsByAttempt = new Map<string, EvaluationRow[]>();
+    for (const ev of evaluations) {
+      const list = evalsByAttempt.get(ev.attemptId) ?? [];
+      list.push(ev);
+      evalsByAttempt.set(ev.attemptId, list);
+    }
+
+    const lastTurn = existingTurns[existingTurns.length - 1] ?? null;
+    if (lastTurn) {
+      if (lastTurn.status === "evaluating") {
+        throw new AppError(
+          "EVALUATION_IN_PROGRESS",
+          409,
+          "Previous answer is still being evaluated. Wait until evaluation completes before requesting the next question.",
+          { retryable: true }
+        );
+      }
+      const lastTurnAttempts = attemptsByTurn.get(lastTurn.id) ?? [];
+      const hasEvaluatedAttempt = lastTurnAttempts.some(
+        (att) => att.status === "evaluated" && (evalsByAttempt.get(att.id) ?? []).length > 0
+      );
+      if (lastTurn.status !== "evaluated" || !hasEvaluatedAttempt) {
+        throw new AppError(
+          "PREVIOUS_TURN_NOT_EVALUATED",
+          409,
+          "Previous answer must be saved and evaluated before requesting the next question."
+        );
+      }
+    }
+
+    const conversationHistory: AiConversationHistoryItem[] = existingTurns.map((t) => {
+      const turnAttempts = attemptsByTurn.get(t.id) ?? [];
+      const evaluatedAttempts = turnAttempts.filter((a) => a.status === "evaluated");
+      const chosenAttempt =
+        evaluatedAttempts[evaluatedAttempts.length - 1] ??
+        turnAttempts[turnAttempts.length - 1] ??
+        null;
+      const attEvals = chosenAttempt ? (evalsByAttempt.get(chosenAttempt.id) ?? []) : [];
+      const latestEval = attEvals[attEvals.length - 1] ?? null;
+      const rawSummary = latestEval?.feedbackJson?.summary;
+
+      return {
+        turn_id: t.id,
+        turn_order: t.turnOrder,
+        question_text: t.questionText,
+        question_type: t.questionType,
+        is_follow_up: t.isFollowUp,
+        parent_turn_id: t.parentTurnId ?? null,
+        transcript: chosenAttempt?.transcriptText ?? null,
+        evaluation_status: latestEval?.status ?? null,
+        evaluation_summary: typeof rawSummary === "string" ? rawSummary : null,
+        overall_score: latestEval?.overallScore ?? null,
+        missing_aspects: latestEval?.missingAspectsJson ?? [],
+        relevant_evidence: (latestEval?.evidenceQuotesJson ?? []).slice(0, 6).map((q) => ({
+          dimension: q.dimension,
+          quote: q.quote,
+          rationale: q.rationale ?? null
+        }))
+      };
+    });
+
+    const aiRequestId = options.requestId;
+    const aiIdempotencyKey =
+      options.idempotencyKey ?? `next-q-${session.id}-${existingTurns.length + 1}`;
+
+    let aiRes;
+    try {
+      aiRes = await generateNextQuestionWithAi(
+        {
+          request_id: aiRequestId,
+          session_id: session.id,
+          locale: session.locale,
+          max_questions: session.totalQuestions,
+          current_question_count: existingTurns.length,
+          interview_context: {
+            target_role: session.targetRole,
+            company_name: session.companyName ?? null,
+            job_description: session.jobDescription ?? null,
+            experience_level: session.experienceLevel,
+            interview_type: session.interviewType,
+            additional_context: session.additionalContext ?? null
+          },
+          candidate_profile: {
+            education_context: userProfile?.educationContext ?? null,
+            major: userProfile?.major ?? null,
+            work_experience: userProfile?.workExperience ?? null,
+            organization_experience: userProfile?.organizationExperience ?? null,
+            project_experience: userProfile?.projectExperience ?? null,
+            highlighted_skills: userProfile?.highlightedSkills ?? []
+          },
+          conversation_history: conversationHistory
+        },
+        {
+          requestId: aiRequestId,
+          idempotencyKey: aiIdempotencyKey
+        }
+      );
+    } catch (error) {
+      const aiErr =
+        error instanceof AiServiceError
+          ? error
+          : new AiServiceError(
+              "AI_SERVICE_UNREACHABLE",
+              "AI next-question generation failed.",
+              503,
+              true
+            );
+      throw new AppError(aiErr.code, aiErr.statusCode ?? 503, aiErr.message, {
+        retryable: aiErr.retryable
+      });
+    }
+
+    const q = aiRes.question;
+    const existingTurnIds = new Set(existingTurns.map((t) => t.id));
+    if (existingTurns.length === 0 && q.is_follow_up) {
+      throw new AppError(
+        "AI_SERVICE_INVALID_RESPONSE",
+        502,
+        "First interview question cannot be marked as a follow-up."
+      );
+    }
+    if (q.parent_turn_id && !existingTurnIds.has(q.parent_turn_id)) {
+      throw new AppError(
+        "AI_SERVICE_INVALID_RESPONSE",
+        502,
+        "AI returned a parent_turn_id that does not belong to this session."
+      );
+    }
+    const resolvedParentTurnId = q.is_follow_up
+      ? (q.parent_turn_id ?? lastTurn?.id ?? null)
+      : null;
+
+    const inserted = await db.transaction(async (tx) => {
+      const lockedSession = await lockSessionForUpdate(userId, session.id, tx);
+      if (!lockedSession) {
+        throw new AppError("SESSION_NOT_FOUND", 404, "Interview session was not found.");
+      }
+      if (["completed", "cancelled", "failed"].includes(lockedSession.status)) {
+        throw new AppError(
+          "INVALID_SESSION_TRANSITION",
+          409,
+          `Cannot generate next question for a session in '${lockedSession.status}' status.`
+        );
+      }
+      if (lockedSession.status !== "in_progress") {
+        throw new AppError(
+          "INVALID_SESSION_STATE",
+          409,
+          `Session must be in_progress to add the next question (current: '${lockedSession.status}').`
+        );
+      }
+
+      const txTurns = await listTurnsBySession(session.id, tx);
+      if (txTurns.length >= lockedSession.totalQuestions) {
+        return { limitReached: true as const, turn: null, count: txTurns.length };
+      }
+      if (txTurns.length !== existingTurns.length) {
+        throw new AppError(
+          "QUESTION_GENERATION_IN_PROGRESS",
+          409,
+          "Another question was added concurrently. Refresh the session state.",
+          { retryable: true }
+        );
+      }
+
+      const nextTurnOrder = txTurns.reduce((max, t) => Math.max(max, t.turnOrder), 0) + 1;
+      const [turn] = await tx
+        .insert(interviewTurns)
+        .values({
+          sessionId: session.id,
+          turnOrder: nextTurnOrder,
+          questionId: null,
+          questionVersion: q.question_version ?? `adaptive-turn-${nextTurnOrder}`,
+          questionText: q.question_text,
+          speaker: "interviewer",
+          isFollowUp: q.is_follow_up,
+          parentTurnId: resolvedParentTurnId,
+          probesJson: q.probes,
+          competencyTagsJson: q.competency_tags,
+          questionType: q.question_type,
+          level: q.level,
+          integrationMetadataJson: {
+            source: "ai_adaptive",
+            prompt_version: aiRes.prompt_version ?? null,
+            model_manifest_version: aiRes.model_manifest_version ?? null,
+            ai_request_id: aiRes.request_id
+          },
+          status: "pending"
+        })
+        .returning();
+      if (!turn) throw new Error("Failed to persist adaptive interview turn.");
+
+      const now = new Date();
+      await tx
+        .update(interviewSessions)
+        .set({
+          lastActivityAt: now,
+          updatedAt: now
+        })
+        .where(eq(interviewSessions.id, session.id));
+
+      if (options.idempotencyKey && requestHash) {
+        await saveIdempotencyRecord(
+          {
+            userId,
+            scope: "interview.next_question",
+            idempotencyKey: options.idempotencyKey,
+            requestHash,
+            resourceType: "interview_turn",
+            resourceId: turn.id,
+            responseStatus: 201
+          },
+          tx
+        );
+      }
+
+      await writeAuditLog(
+        {
+          actorUserId: userId,
+          actorRole: options.actorRole,
+          action: "interview.adaptive_question_generated",
+          entityType: "interview_turn",
+          entityId: turn.id,
+          metadata: {
+            session_id: session.id,
+            turn_order: turn.turnOrder,
+            is_follow_up: turn.isFollowUp,
+            parent_turn_id: turn.parentTurnId
+          },
+          requestId: options.requestId
+        },
+        tx
+      );
+
+      return { limitReached: false as const, turn, count: nextTurnOrder };
+    });
+
+    if (inserted.limitReached || !inserted.turn) {
+      return {
+        status: 200 as const,
+        data: {
+          completed: true,
+          reason: "MAX_QUESTIONS_REACHED" as const,
+          turn: null,
+          question_count: inserted.count,
+          max_questions: session.totalQuestions,
+          remaining_questions: 0,
+          idempotent_replay: false
+        }
+      };
+    }
+
+    return {
+      status: 201 as const,
+      data: {
+        completed: false,
+        reason: null,
+        turn: formatTurn(inserted.turn),
+        question_count: inserted.count,
+        max_questions: session.totalQuestions,
+        remaining_questions: Math.max(0, session.totalQuestions - inserted.count),
+        idempotent_replay: false
+      }
+    };
+  } finally {
+    activeNextQuestionSessions.delete(session.id);
+  }
 }
 
 export async function pauseInterviewSession(userId: string, sessionId: string) {
@@ -1306,7 +1506,9 @@ async function evaluateAttemptInternal(params: {
       .from(interviewTurns)
       .where(eq(interviewTurns.sessionId, session.id));
 
+    const isAdaptive = resolveInterviewMode(session) === "adaptive";
     const allEvaluated =
+      !isAdaptive &&
       allTurns.length >= session.totalQuestions &&
       allTurns.every((t) => t.status === "evaluated");
 

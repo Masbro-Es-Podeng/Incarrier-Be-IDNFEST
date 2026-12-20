@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
+import { CONTENT_VERSION } from "../../content/learning/index.js";
 import { db } from "../../db/client.js";
 import {
   learningLessons,
@@ -11,6 +12,7 @@ import {
 import { learningResources } from "../../db/schema/resources.js";
 import {
   getAuthUser,
+  getIdempotencyKey,
   jsonData,
   parseJsonBody,
   parseOptionalJsonBody,
@@ -21,6 +23,21 @@ import { AppError } from "../../lib/errors.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { recordActivity } from "../../services/activity.js";
 import type { AppEnv } from "../../types/app.js";
+import { submitActivityBodySchema, startRunBodySchema } from "./schemas.js";
+import {
+  completeLessonRun,
+  getContinueInfo,
+  getLearningHistory,
+  getLearningOverview,
+  getLearningPath,
+  getLessonDetail,
+  getLessonResult,
+  getRunDetail,
+  getRunResult,
+  getWorldDetail,
+  startLessonRun,
+  submitActivityAttempt
+} from "./service.js";
 
 const bookmarkPostSchema = z
   .object({
@@ -42,8 +59,168 @@ const progressPatchSchema = z
 const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+/** Key lesson paket konten, mis. "interview-basics-l01". */
+const contentLessonKeyPattern = /^[a-z0-9-]+-l\d{2}$/;
+const activityKeyPattern = /^w\d{2}-l\d{2}-a\d+$/;
+
 export const learningRoutes = new Hono<AppEnv>();
 learningRoutes.use("*", requireAuth);
+
+/* ================================================================== */
+/* Universal Interview Learning Path (paket konten milik BE)           */
+/* ================================================================== */
+
+learningRoutes.get("/learning/path", async (c) => {
+  const user = getAuthUser(c);
+  const path = await getLearningPath(user.id);
+  return jsonData(c, path);
+});
+
+learningRoutes.get("/learning/worlds/:worldKey", async (c) => {
+  const user = getAuthUser(c);
+  const data = await getWorldDetail(user.id, c.req.param("worldKey").trim());
+  return jsonData(c, data);
+});
+
+learningRoutes.post("/learning/lessons/:lessonKey/runs", async (c) => {
+  const user = getAuthUser(c);
+  const lessonKey = c.req.param("lessonKey").trim();
+  await parseOptionalJsonBody(c, startRunBodySchema);
+  const outcome = await startLessonRun(user.id, lessonKey);
+  return jsonData(c, { run: outcome.run, resumed: outcome.resumed }, outcome.status);
+});
+
+learningRoutes.get("/learning/lessons/:lessonKey/result", async (c) => {
+  const user = getAuthUser(c);
+  const lessonKey = c.req.param("lessonKey").trim();
+  const runIdParam = parseQueryParam(c, "run_id");
+  const runId = runIdParam ? parseUuidParam(runIdParam, "run_id") : undefined;
+  const result = await getLessonResult(user.id, lessonKey, runId);
+  return jsonData(c, result);
+});
+
+learningRoutes.get("/learning/runs/:runId", async (c) => {
+  const user = getAuthUser(c);
+  const runId = parseUuidParam(c.req.param("runId"), "runId");
+  const detail = await getRunDetail(user.id, runId);
+  return jsonData(c, detail);
+});
+
+learningRoutes.get("/learning/runs/:runId/result", async (c) => {
+  const user = getAuthUser(c);
+  const runId = parseUuidParam(c.req.param("runId"), "runId");
+  const result = await getRunResult(user.id, runId);
+  return jsonData(c, result);
+});
+
+learningRoutes.post("/learning/runs/:runId/activities/:activityKey/submit", async (c) => {
+  const user = getAuthUser(c);
+  const runId = parseUuidParam(c.req.param("runId"), "runId");
+  const activityKey = c.req.param("activityKey").trim();
+  if (!activityKeyPattern.test(activityKey)) {
+    throw new AppError("ACTIVITY_NOT_FOUND", 404, "Aktivitas tidak ditemukan.");
+  }
+  const body = await parseJsonBody(c, submitActivityBodySchema);
+  const headerKey = getIdempotencyKey(c, false);
+  if (headerKey && body.idempotency_key && headerKey !== body.idempotency_key) {
+    throw new AppError(
+      "VALIDATION_ERROR",
+      400,
+      "Idempotency-Key header dan idempotency_key pada body harus sama."
+    );
+  }
+  const idempotencyKey = headerKey ?? body.idempotency_key ?? null;
+  const outcome = await submitActivityAttempt(
+    user.id,
+    runId,
+    activityKey,
+    body.response,
+    idempotencyKey
+  );
+  return jsonData(
+    c,
+    {
+      replay: outcome.replay,
+      attempt: outcome.attempt,
+      run: outcome.run,
+      progress: outcome.progress,
+      score: outcome.score
+    },
+    outcome.status
+  );
+});
+
+learningRoutes.post("/learning/runs/:runId/complete", async (c) => {
+  const user = getAuthUser(c);
+  const runId = parseUuidParam(c.req.param("runId"), "runId");
+  const outcome = await completeLessonRun(user.id, runId);
+  return jsonData(c, outcome);
+});
+
+learningRoutes.get("/learning/history", async (c) => {
+  const user = getAuthUser(c);
+  const history = await getLearningHistory(user.id);
+  return jsonData(c, history);
+});
+
+learningRoutes.get("/learning/continue", async (c) => {
+  const user = getAuthUser(c);
+  const continueInfo = await getContinueInfo(user.id);
+  return jsonData(c, {
+    content_version: CONTENT_VERSION,
+    continue: continueInfo
+  });
+});
+
+learningRoutes.get("/learning/progress", async (c) => {
+  const user = getAuthUser(c);
+  const [overview, resources, bookmarks] = await Promise.all([
+    getLearningOverview(user.id),
+    db
+      .select({ id: learningResources.id })
+      .from(learningResources)
+      .where(eq(learningResources.lifecycleStatus, "published")),
+    db
+      .select({
+        isBookmarked: userLearningBookmarks.isBookmarked,
+        isCompleted: userLearningBookmarks.isCompleted
+      })
+      .from(userLearningBookmarks)
+      .where(eq(userLearningBookmarks.userId, user.id))
+  ]);
+  const resourcesBookmarked = bookmarks.filter((b) => b.isBookmarked).length;
+  const resourcesCompleted = bookmarks.filter((b) => b.isCompleted).length;
+
+  return jsonData(c, {
+    content_version: CONTENT_VERSION,
+    lessons: {
+      total_available: overview.stats.total_lessons,
+      completed: overview.stats.lessons_completed,
+      in_progress: overview.stats.lessons_in_progress,
+      not_started: overview.stats.lessons_not_started
+    },
+    worlds: {
+      total_available: overview.stats.total_worlds,
+      completed: overview.stats.worlds_completed
+    },
+    activities: {
+      total_available: overview.stats.total_activities
+    },
+    progress_percent: overview.stats.progress_percent,
+    next_lesson_key: overview.stats.next_lesson_key,
+    continue: overview.continue,
+    // Kompatibilitas klien lama untuk resource eksternal; tidak dipakai jalur belajar utama.
+    resources: {
+      total_available: resources.length,
+      bookmarked: resourcesBookmarked,
+      completed: resourcesCompleted
+    }
+  });
+});
+
+/* ================================================================== */
+/* Legacy units/lessons (dipertahankan untuk kompatibilitas)           */
+/* ================================================================== */
 
 learningRoutes.get("/learning/units", async (c) => {
   const user = getAuthUser(c);
@@ -184,9 +361,18 @@ learningRoutes.get("/learning/units/:idOrSlug", async (c) => {
   });
 });
 
-learningRoutes.get("/learning/lessons/:id", async (c) => {
+learningRoutes.get("/learning/lessons/:idOrKey", async (c) => {
   const user = getAuthUser(c);
-  const lessonId = parseUuidParam(c.req.param("id"), "id");
+  const param = c.req.param("idOrKey").trim();
+
+  // New content-package lesson key, e.g. "interview-basics-l01".
+  if (contentLessonKeyPattern.test(param)) {
+    const data = await getLessonDetail(user.id, param);
+    return jsonData(c, data);
+  }
+
+  // Legacy UUID-based lesson endpoint (kept for compatibility).
+  const lessonId = parseUuidParam(param, "id");
 
   const [lesson] = await db
     .select()
@@ -289,37 +475,9 @@ learningRoutes.patch("/learning/lessons/:id/progress", async (c) => {
   });
 });
 
-learningRoutes.get("/learning/progress", async (c) => {
-  const user = getAuthUser(c);
-  const [lessons, lessonProg, resources, bookmarks] = await Promise.all([
-    db
-      .select({ id: learningLessons.id })
-      .from(learningLessons)
-      .where(eq(learningLessons.lifecycleStatus, "published")),
-    db.select().from(userLessonProgress).where(eq(userLessonProgress.userId, user.id)),
-    db
-      .select({ id: learningResources.id })
-      .from(learningResources)
-      .where(eq(learningResources.lifecycleStatus, "published")),
-    db.select().from(userLearningBookmarks).where(eq(userLearningBookmarks.userId, user.id))
-  ]);
-
-  const completedLessons = lessonProg.filter((p) => p.isCompleted).length;
-  const completedResources = bookmarks.filter((b) => b.isCompleted).length;
-
-  return jsonData(c, {
-    lessons: {
-      total_available: lessons.length,
-      completed: completedLessons,
-      in_progress: lessonProg.filter((p) => !p.isCompleted && p.progressPercent > 0).length
-    },
-    resources: {
-      total_available: resources.length,
-      bookmarked: bookmarks.filter((b) => b.isBookmarked).length,
-      completed: completedResources
-    }
-  });
-});
+/* ================================================================== */
+/* External learning resources (dipertahankan; bukan jalur utama)      */
+/* ================================================================== */
 
 learningRoutes.get("/learning-resources", async (c) => {
   const user = getAuthUser(c);

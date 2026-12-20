@@ -68,6 +68,20 @@ export async function findSessionByIdForUser(
   return row;
 }
 
+export async function lockSessionForUpdate(
+  userId: string,
+  sessionId: string,
+  client: DbClient = db
+): Promise<SessionRow | undefined> {
+  const [row] = await client
+    .select()
+    .from(interviewSessions)
+    .where(and(eq(interviewSessions.id, sessionId), eq(interviewSessions.userId, userId)))
+    .for("update")
+    .limit(1);
+  return row;
+}
+
 export async function findTargetForUser(
   userId: string,
   targetId: string,

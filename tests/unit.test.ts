@@ -3,6 +3,7 @@ import { verifyEvidenceExtraction } from "../src/services/evidence-verifier.js";
 import {
   AiServiceError,
   evaluateEvidenceWithAi,
+  generateNextQuestionWithAi,
   generateQuestionsWithAi,
   generateSessionReportWithAi,
   type AiEvidenceExtractionResponse
@@ -216,6 +217,128 @@ describe("Unit Tests — AI Service Client", () => {
       { baseUrl: "http://localhost:8000", apiKey: "secret", fetchImpl: reportFetch }
     );
     expect(rRes.overall_score).toBe(88);
+  });
+
+  it("validates adaptive next-question request and strict single-question response", async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const adaptiveFetch = (async (_url: URL | string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          request_id: "rnq-1",
+          question: {
+            question_text: "Apa dampak terukur dari optimasi query yang kamu lakukan?",
+            question_type: "experience",
+            level: "junior",
+            competency_tags: ["problem_solving", "result"],
+            probes: ["Seberapa cepat latensinya berubah?"],
+            is_follow_up: true,
+            parent_turn_id: "11111111-1111-4111-8111-111111111111",
+            question_version: "adaptive-q-v1"
+          },
+          prompt_version: "adaptive-prompt-v1",
+          model_manifest_version: "adaptive-model-v1"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await generateNextQuestionWithAi(
+      {
+        request_id: "rnq-1",
+        session_id: "22222222-2222-4222-8222-222222222222",
+        locale: "id-ID",
+        max_questions: 5,
+        current_question_count: 1,
+        interview_context: {
+          target_role: "Backend Engineer",
+          company_name: "PT Maju",
+          job_description: "Membangun API dengan TypeScript.",
+          experience_level: "beginner",
+          interview_type: "technical",
+          additional_context: null
+        },
+        candidate_profile: {
+          education_context: "S1 Informatika",
+          major: "Informatika",
+          work_experience: null,
+          organization_experience: null,
+          project_experience: "REST API kampus",
+          highlighted_skills: ["TypeScript", "PostgreSQL"]
+        },
+        conversation_history: [
+          {
+            turn_id: "11111111-1111-4111-8111-111111111111",
+            turn_order: 1,
+            question_text: "Ceritakan proyek backend terbaikmu.",
+            question_type: "experience",
+            is_follow_up: false,
+            parent_turn_id: null,
+            transcript: "Saya mengoptimasi query PostgreSQL di API pendaftaran.",
+            evaluation_status: "INSUFFICIENT_EVIDENCE",
+            evaluation_summary: "Hasil terukur belum dijelaskan.",
+            overall_score: null,
+            missing_aspects: ["Hasil terukur belum disebutkan."],
+            relevant_evidence: [
+              {
+                dimension: "ACTION",
+                quote: "Saya mengoptimasi query PostgreSQL di API pendaftaran.",
+                rationale: "Aksi teknis disebutkan."
+              }
+            ]
+          }
+        ]
+      },
+      { requestId: "rnq-1", idempotencyKey: "knq-1" },
+      { baseUrl: "http://localhost:8000", apiKey: "secret", fetchImpl: adaptiveFetch }
+    );
+
+    expect(res.question.is_follow_up).toBe(true);
+    expect(res.question.parent_turn_id).toBe("11111111-1111-4111-8111-111111111111");
+    expect(capturedBody.max_questions).toBe(5);
+    expect(capturedBody.current_question_count).toBe(1);
+    expect(JSON.stringify(capturedBody)).not.toContain("email");
+    expect(JSON.stringify(capturedBody)).not.toContain("password");
+
+    const invalidBatchFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          request_id: "rnq-2",
+          questions: [{ question_text: "Batch tidak valid" }]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )) as unknown as typeof fetch;
+
+    await expect(
+      generateNextQuestionWithAi(
+        {
+          request_id: "rnq-2",
+          session_id: "22222222-2222-4222-8222-222222222222",
+          locale: "id-ID",
+          max_questions: 5,
+          current_question_count: 0,
+          interview_context: {
+            target_role: "Backend Engineer",
+            company_name: null,
+            job_description: null,
+            experience_level: "beginner",
+            interview_type: "general",
+            additional_context: null
+          },
+          candidate_profile: {
+            education_context: null,
+            major: null,
+            work_experience: null,
+            organization_experience: null,
+            project_experience: null,
+            highlighted_skills: []
+          },
+          conversation_history: []
+        },
+        { requestId: "rnq-2", idempotencyKey: "knq-2" },
+        { baseUrl: "http://localhost:8000", apiKey: "secret", maxRetries: 0, fetchImpl: invalidBatchFetch }
+      )
+    ).rejects.toMatchObject({ code: "AI_SERVICE_INVALID_RESPONSE", retryable: false });
   });
 
   it("throws AI_SERVICE_NOT_CONFIGURED when base URL or API key is missing", async () => {

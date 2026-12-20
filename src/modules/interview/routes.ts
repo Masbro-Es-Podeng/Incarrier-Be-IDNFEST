@@ -21,6 +21,7 @@ import {
   createTurnSchema,
   editTranscriptSchema,
   evaluateSessionSchema,
+  nextQuestionSchema,
   startSessionSchema,
   submitAttemptSchema
 } from "./schemas.js";
@@ -30,6 +31,7 @@ import {
   completeInterviewSession,
   createAttempt,
   createInterviewSession,
+  generateNextAdaptiveQuestion,
   getActiveSession,
   getAttemptEvaluationStatus,
   getConversationHistory,
@@ -110,16 +112,27 @@ interviewRoutes.get("/sessions/:id", async (c) => {
 interviewRoutes.post("/sessions/:id/start", async (c) => {
   const user = getAuthUser(c);
   const sessionId = parseUuidParam(c.req.param("id"), "id");
-  const body = (await parseOptionalJsonBody(c, startSessionSchema)) ?? {
-    request_ai_questions: false
-  };
+  await parseOptionalJsonBody(c, startSessionSchema);
 
   const result = await startInterviewSession(user.id, sessionId, {
-    requestAiQuestions: body.request_ai_questions,
     requestId: c.get("requestId"),
     actorRole: user.role
   });
   return jsonData(c, result);
+});
+
+interviewRoutes.post("/sessions/:id/next-question", evalRateLimit, async (c) => {
+  const user = getAuthUser(c);
+  const sessionId = parseUuidParam(c.req.param("id"), "id");
+  await parseOptionalJsonBody(c, nextQuestionSchema);
+  const idempotencyKey = getIdempotencyKey(c, false);
+
+  const result = await generateNextAdaptiveQuestion(user.id, sessionId, {
+    idempotencyKey,
+    requestId: c.get("requestId"),
+    actorRole: user.role
+  });
+  return jsonData(c, result.data, result.status);
 });
 
 interviewRoutes.post("/sessions/:id/pause", async (c) => {
