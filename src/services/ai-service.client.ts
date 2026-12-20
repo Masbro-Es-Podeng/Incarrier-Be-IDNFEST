@@ -238,23 +238,41 @@ async function postToAiService<TReq, TRes>(params: {
 }): Promise<TRes> {
   const validatedInput = params.requestSchema.parse(params.input);
   const options = params.options ?? {};
-  const baseUrl = options.baseUrl ?? process.env.AI_SERVICE_BASE_URL ?? env.AI_SERVICE_BASE_URL;
-  const apiKey = options.apiKey ?? process.env.AI_SERVICE_API_KEY ?? env.AI_SERVICE_API_KEY;
+  const baseUrl = (
+    options.baseUrl !== undefined ? options.baseUrl : (process.env.AI_SERVICE_BASE_URL ?? "")
+  ).trim();
+  const apiKey = (
+    options.apiKey !== undefined ? options.apiKey : (process.env.AI_SERVICE_API_KEY ?? "")
+  ).trim();
   const timeoutMs = options.timeoutMs ?? env.AI_SERVICE_TIMEOUT_MS;
   const maxRetries = options.maxRetries ?? env.AI_SERVICE_MAX_RETRIES;
   const retryBaseDelayMs = options.retryBaseDelayMs ?? env.AI_SERVICE_RETRY_BASE_DELAY_MS;
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  if (!apiKey) {
+  if (!baseUrl || !apiKey) {
     throw new AiServiceError(
       "AI_SERVICE_NOT_CONFIGURED",
-      "AI_SERVICE_API_KEY is not configured.",
+      !baseUrl && !apiKey
+        ? "AI_SERVICE_BASE_URL and AI_SERVICE_API_KEY are not configured."
+        : !baseUrl
+          ? "AI_SERVICE_BASE_URL is not configured."
+          : "AI_SERVICE_API_KEY is not configured.",
       503,
       false
     );
   }
 
-  const url = new URL(params.path, baseUrl);
+  let url: URL;
+  try {
+    url = new URL(params.path, baseUrl);
+  } catch {
+    throw new AiServiceError(
+      "AI_SERVICE_NOT_CONFIGURED",
+      "AI_SERVICE_BASE_URL is not a valid URL.",
+      503,
+      false
+    );
+  }
   let lastError: AiServiceError | null = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {

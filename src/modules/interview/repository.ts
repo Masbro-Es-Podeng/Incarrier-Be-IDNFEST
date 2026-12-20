@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
 import { db, type DbClient } from "../../db/client.js";
 import { modelManifests, rubricVersions } from "../../db/schema/governance.js";
 import {
@@ -92,12 +92,21 @@ export async function findUserProfile(userId: string, client: DbClient = db) {
 
 export async function listPublishedQuestions(
   locale: string,
-  client: DbClient = db
+  client: DbClient = db,
+  options: { allowTestFixture?: boolean } = {}
 ): Promise<QuestionRow[]> {
+  const allowFixture = options.allowTestFixture ?? process.env.NODE_ENV === "test";
+  const conditions = [
+    eq(questionBank.locale, locale),
+    eq(questionBank.lifecycleStatus, "published")
+  ];
+  if (!allowFixture) {
+    conditions.push(ne(questionBank.source, "team_curated_fixture"));
+  }
   return client
     .select()
     .from(questionBank)
-    .where(and(eq(questionBank.locale, locale), eq(questionBank.lifecycleStatus, "published")))
+    .where(and(...conditions))
     .orderBy(asc(questionBank.questionCode));
 }
 
@@ -178,17 +187,20 @@ export async function listEvaluationsByAttemptForUser(
 
 export async function findOptionalActiveRubricVersion(
   isProduction: boolean,
-  client: DbClient = db
+  client: DbClient = db,
+  options: { allowTestFixture?: boolean } = {}
 ): Promise<string | null> {
-  const eligibleStatuses = isProduction
-    ? (["approved"] as const)
-    : (["test_fixture", "approved", "pending_approval"] as const);
+  const allowFixture =
+    !isProduction && (options.allowTestFixture ?? process.env.NODE_ENV === "test");
+  const eligibleStatuses = allowFixture
+    ? (["approved", "test_fixture"] as const)
+    : (["approved"] as const);
   const rows = await client
     .select()
     .from(rubricVersions)
     .where(inArray(rubricVersions.status, [...eligibleStatuses]));
 
-  const preference = isProduction ? ["approved"] : ["test_fixture", "approved", "pending_approval"];
+  const preference: string[] = allowFixture ? ["approved", "test_fixture"] : ["approved"];
   rows.sort((a, b) => preference.indexOf(a.status) - preference.indexOf(b.status));
   const selected = rows.find((r) => r.scoringEnabled) ?? rows[0];
   return selected?.version ?? null;
@@ -196,11 +208,14 @@ export async function findOptionalActiveRubricVersion(
 
 export async function findActiveModelManifestVersion(
   isProduction: boolean,
-  client: DbClient = db
-): Promise<string> {
-  const eligibleStatuses = isProduction
-    ? (["approved"] as const)
-    : (["test_fixture", "approved", "pending_approval"] as const);
+  client: DbClient = db,
+  options: { allowTestFixture?: boolean } = {}
+): Promise<string | null> {
+  const allowFixture =
+    !isProduction && (options.allowTestFixture ?? process.env.NODE_ENV === "test");
+  const eligibleStatuses = allowFixture
+    ? (["approved", "test_fixture"] as const)
+    : (["approved"] as const);
   const rows = await client
     .select()
     .from(modelManifests)
@@ -210,9 +225,9 @@ export async function findActiveModelManifestVersion(
         inArray(modelManifests.approvalStatus, [...eligibleStatuses])
       )
     );
-  const preference = isProduction ? ["approved"] : ["test_fixture", "approved", "pending_approval"];
+  const preference: string[] = allowFixture ? ["approved", "test_fixture"] : ["approved"];
   rows.sort((a, b) => preference.indexOf(a.approvalStatus) - preference.indexOf(b.approvalStatus));
-  return rows[0]?.manifestVersion ?? "ai-service-unpinned";
+  return rows[0]?.manifestVersion ?? null;
 }
 
 export async function findReportBySessionForUser(

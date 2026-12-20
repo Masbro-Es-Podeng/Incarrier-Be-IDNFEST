@@ -182,7 +182,10 @@ function buildAiValidatedEvaluationRecord(params: {
 
   // Backend never fabricates a numeric score. Only store overall_score if provided by AI/ML.
   const aiOverallScore =
-    typeof params.extraction.overall_score === "number" ? params.extraction.overall_score : null;
+    typeof params.extraction.overall_score === "number" &&
+    Number.isFinite(params.extraction.overall_score)
+      ? params.extraction.overall_score
+      : null;
 
   const isSufficient =
     params.extraction.extraction_status !== "INSUFFICIENT_EVIDENCE" &&
@@ -754,6 +757,7 @@ export async function startInterviewSession(
   return {
     session: formatSessionSummary(updated ?? session),
     turns: turns.map(formatTurn),
+    question_generation_status: turns.length > 0 ? "populated" : "pending_ai",
     auto_open_mic: false
   };
 }
@@ -1143,6 +1147,7 @@ async function evaluateAttemptInternal(params: {
     .where(eq(interviewTurns.id, turn.id));
 
   let evalPayload: EvaluationPayload;
+  let aiFailedErrorCode: string | null = null;
 
   try {
     const extraction = await evaluateEvidenceWithAi(
@@ -1161,8 +1166,8 @@ async function evaluateAttemptInternal(params: {
         transcript: attempt.transcriptText,
         transcript_version: attempt.transcriptVersion,
         question_version: turn.questionVersion ?? `turn-${turn.turnOrder}`,
-        rubric_version: rubricVersion ?? "ai-default",
-        model_manifest_version: modelManifestVersion,
+        rubric_version: rubricVersion ?? "unapproved",
+        model_manifest_version: modelManifestVersion ?? "unpinned",
         dimensions: ["situation", "task", "action", "result", "relevance", "clarity"]
       },
       { requestId, idempotencyKey }
@@ -1177,6 +1182,7 @@ async function evaluateAttemptInternal(params: {
       error instanceof AiServiceError
         ? error
         : new AiServiceError("AI_SERVICE_UNREACHABLE", "AI evaluation failed.", 503, true);
+    aiFailedErrorCode = aiErr.code;
 
     if (!allowFallback) {
       const failedAt = new Date();
@@ -1243,7 +1249,9 @@ async function evaluateAttemptInternal(params: {
         extractionStatus: evalPayload.extractionStatus,
         evaluationVersion: evalPayload.evaluationVersion,
         rubricVersion,
-        modelManifestVersion: evalPayload.modelManifestVersion ?? modelManifestVersion,
+        modelManifestVersion: aiFailedErrorCode
+          ? null
+          : (evalPayload.modelManifestVersion ?? modelManifestVersion),
         promptVersion: evalPayload.promptVersion,
         transcriptVersion: attempt.transcriptVersion,
         transcriptHash: attempt.transcriptHash,
@@ -1253,25 +1261,45 @@ async function evaluateAttemptInternal(params: {
     if (!createdEval) throw new Error("Failed to save turn evaluation.");
 
     const evaluatedAt = new Date();
-    await tx
-      .update(interviewTurnAttempts)
-      .set({
-        status: "evaluated",
-        lastErrorCode: null,
-        evaluatedAt,
-        updatedAt: evaluatedAt
-      })
-      .where(eq(interviewTurnAttempts.id, attempt.id));
+    if (aiFailedErrorCode) {
+      await tx
+        .update(interviewTurnAttempts)
+        .set({
+          status: "evaluation_failed",
+          lastErrorCode: aiFailedErrorCode,
+          updatedAt: evaluatedAt
+        })
+        .where(eq(interviewTurnAttempts.id, attempt.id));
 
-    await tx
-      .update(interviewTurns)
-      .set({
-        status: "evaluated",
-        errorCode: null,
-        completedAt: turn.completedAt ?? evaluatedAt,
-        updatedAt: evaluatedAt
-      })
-      .where(eq(interviewTurns.id, turn.id));
+      await tx
+        .update(interviewTurns)
+        .set({
+          status: "pending",
+          errorCode: aiFailedErrorCode,
+          updatedAt: evaluatedAt
+        })
+        .where(eq(interviewTurns.id, turn.id));
+    } else {
+      await tx
+        .update(interviewTurnAttempts)
+        .set({
+          status: "evaluated",
+          lastErrorCode: null,
+          evaluatedAt,
+          updatedAt: evaluatedAt
+        })
+        .where(eq(interviewTurnAttempts.id, attempt.id));
+
+      await tx
+        .update(interviewTurns)
+        .set({
+          status: "evaluated",
+          errorCode: null,
+          completedAt: turn.completedAt ?? evaluatedAt,
+          updatedAt: evaluatedAt
+        })
+        .where(eq(interviewTurns.id, turn.id));
+    }
 
     const allTurns = await tx
       .select({ status: interviewTurns.status })
