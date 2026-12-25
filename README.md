@@ -76,6 +76,15 @@ npm run mock:ai
 - `npm run db:migrate` — Jalankan migrasi database
 - `npm run mock:ai` — Jalankan mock AI service lokal (`http://localhost:8000`)
 
+## Konfigurasi Rate Limiting Terdistribusi (Redis — T-14)
+
+Secara default di environment development/test lokal (ketika `REDIS_URL` kosong), backend menggunakan adapter in-memory eksplisit non-terdistribusi agar pengembangan lokal tidak memerlukan akun Redis eksternal. Untuk deployment multi-instance atau lingkungan kompetisi yang di-hosting, sediakan Redis dan atur variabel server-only berikut pada environment hosting (jangan pernah commit kredensial ke Git):
+
+- `REDIS_URL=redis://<host>:<port>` (atau `rediss://...` untuk TLS)
+- `RATE_LIMIT_STORE=auto` (`auto` memakai Redis bila `REDIS_URL` terisi; `memory` ditolak secara fail-closed pada `NODE_ENV=production`)
+- `REDIS_CONNECT_TIMEOUT_MS=2000` & `REDIS_COMMAND_TIMEOUT_MS=1500`
+- `TRUST_PROXY=false` (ubah ke `true` hanya di belakang reverse proxy terverifikasi agar `X-Forwarded-For` tidak dapat dipalsukan klien)
+
 ## Dokumentasi Lengkap
 
 - Daftar endpoint API: [`docs/API_DOCUMENTATION.md`](./docs/API_DOCUMENTATION.md)

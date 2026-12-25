@@ -13,7 +13,6 @@ import {
   uuid
 } from "drizzle-orm/pg-core";
 import { user } from "./auth.js";
-import { careerCatalog, skills } from "./career.js";
 import {
   attemptStatusEnum,
   evaluationDimensionEnum,
@@ -25,7 +24,6 @@ import {
   interviewSpeakerEnum,
   interviewTurnStatusEnum,
   interviewTypeEnum,
-  lifecycleStatusEnum,
   questionLevelEnum,
   questionTypeEnum,
   reportStatusEnum,
@@ -55,42 +53,6 @@ export const interviewTargets = pgTable(
   ]
 );
 
-export const questionBank = pgTable(
-  "question_bank",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    questionCode: text("question_code").notNull(),
-    version: integer("version").default(1).notNull(),
-    careerId: uuid("career_id").references(() => careerCatalog.id, { onDelete: "set null" }),
-    careerSlug: text("career_slug"),
-    skillId: uuid("skill_id").references(() => skills.id, { onDelete: "set null" }),
-    questionText: text("question_text").notNull(),
-    probesJson: jsonb("probes_json").$type<string[]>().default([]).notNull(),
-    competencyTagsJson: jsonb("competency_tags_json").$type<string[]>().default([]).notNull(),
-    level: questionLevelEnum("level").default("entry").notNull(),
-    questionType: questionTypeEnum("question_type").notNull(),
-    locale: text("locale").default("id-ID").notNull(),
-    owner: text("owner").notNull(),
-    reviewer: text("reviewer"),
-    reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
-    rubricVersion: text("rubric_version").notNull(),
-    source: text("source").notNull(),
-    lifecycleStatus: lifecycleStatusEnum("lifecycle_status").default("draft").notNull(),
-    supersedesId: uuid("supersedes_id"),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (table) => [
-    uniqueIndex("question_bank_code_version_locale_uq").on(
-      table.questionCode,
-      table.version,
-      table.locale
-    ),
-    index("question_bank_locale_status_idx").on(table.locale, table.lifecycleStatus),
-    index("question_bank_career_idx").on(table.careerSlug, table.lifecycleStatus)
-  ]
-);
-
 export const interviewSessions = pgTable(
   "interview_sessions",
   {
@@ -98,8 +60,6 @@ export const interviewSessions = pgTable(
     userId: text("user_id")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
-    careerId: uuid("career_id").references(() => careerCatalog.id, { onDelete: "set null" }),
-    careerSlug: text("career_slug"),
     interviewTargetId: uuid("interview_target_id").references(() => interviewTargets.id, {
       onDelete: "set null"
     }),
@@ -149,7 +109,6 @@ export const interviewTurns = pgTable(
       .notNull()
       .references(() => interviewSessions.id, { onDelete: "cascade" }),
     turnOrder: integer("turn_order").notNull(),
-    questionId: uuid("question_id").references(() => questionBank.id, { onDelete: "set null" }),
     questionVersion: text("question_version"),
     questionText: text("question_text").notNull(),
     speaker: interviewSpeakerEnum("speaker").default("interviewer").notNull(),
@@ -341,6 +300,47 @@ export const interviewReports = pgTable(
       sql`overall_score is null or (overall_score >= 0 and overall_score <= 100)`
     ),
     index("interview_reports_user_idx").on(table.userId, table.createdAt)
+  ]
+);
+
+export const coachingArtifacts = pgTable(
+  "coaching_artifacts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    sessionId: uuid("session_id")
+      .notNull()
+      .references(() => interviewSessions.id, { onDelete: "cascade" }),
+    reportId: uuid("report_id").references(() => interviewReports.id, {
+      onDelete: "set null"
+    }),
+    turnId: uuid("turn_id").references(() => interviewTurns.id, {
+      onDelete: "cascade"
+    }),
+    attemptId: uuid("attempt_id").references(() => interviewTurnAttempts.id, {
+      onDelete: "set null"
+    }),
+    artifactType: text("artifact_type").notNull(),
+    variantKey: text("variant_key").default("default").notNull(),
+    cacheKey: text("cache_key").notNull(),
+    locale: text("locale").default("id-ID").notNull(),
+    status: text("status").default("completed").notNull(),
+    source: text("source"),
+    payloadJson: jsonb("payload_json").$type<Record<string, unknown> | null>(),
+    modelName: text("model_name"),
+    promptVersion: text("prompt_version"),
+    rubricVersion: text("rubric_version"),
+    extractorVersion: text("extractor_version"),
+    aiRequestId: text("ai_request_id"),
+    errorCode: text("error_code"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
+  },
+  (table) => [
+    uniqueIndex("coaching_artifacts_user_cache_key_uq").on(table.userId, table.cacheKey),
+    index("coaching_artifacts_session_idx").on(table.userId, table.sessionId, table.artifactType)
   ]
 );
 

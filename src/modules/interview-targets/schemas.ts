@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { experienceLevelSchema } from "../identity/schemas.js";
+import { experienceLevelSchema, supportedLocaleSchema } from "../identity/schemas.js";
 
 export const interviewTypeSchema = z.enum([
   "general",
@@ -16,7 +16,7 @@ export const createInterviewTargetSchema = z
     company_name: z.string().trim().max(160).nullable().optional(),
     job_description: z.string().trim().max(10000).nullable().optional(),
     experience_level: experienceLevelSchema.default("beginner"),
-    interview_language: z.string().trim().min(2).max(20).default("id-ID"),
+    interview_language: supportedLocaleSchema.default("id-ID"),
     interview_type: interviewTypeSchema.default("general"),
     additional_context: z.string().trim().max(4000).nullable().optional(),
     is_default: z.boolean().default(false)
@@ -29,7 +29,7 @@ export const updateInterviewTargetSchema = z
     company_name: z.string().trim().max(160).nullable().optional(),
     job_description: z.string().trim().max(10000).nullable().optional(),
     experience_level: experienceLevelSchema.optional(),
-    interview_language: z.string().trim().min(2).max(20).optional(),
+    interview_language: supportedLocaleSchema.optional(),
     interview_type: interviewTypeSchema.optional(),
     additional_context: z.string().trim().max(4000).nullable().optional(),
     is_default: z.boolean().optional()

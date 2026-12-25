@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { env } from "../../config/env.js";
 import { db, type DbClient } from "../../db/client.js";
 import {
@@ -57,6 +57,7 @@ function resolveInterviewMode(s: SessionRow): "adaptive" | "legacy_batch" {
 }
 
 const activeNextQuestionSessions = new Set<string>();
+const activeReportGenerationSessions = new Set<string>();
 
 export function formatSessionSummary(s: SessionRow) {
   return {
@@ -94,7 +95,6 @@ export function formatTurn(t: TurnRow) {
     speaker: t.speaker,
     is_follow_up: t.isFollowUp,
     parent_turn_id: t.parentTurnId,
-    question_id: t.questionId,
     question_version: t.questionVersion,
     question_text: t.questionText,
     probes: t.probesJson,
@@ -159,7 +159,7 @@ export function formatAttempt(a: AttemptRow, evaluations: EvaluationRow[] = []) 
   };
 }
 
-function buildAiValidatedEvaluationRecord(params: {
+export function buildAiValidatedEvaluationRecord(params: {
   transcript: string;
   extraction: AiEvidenceExtractionResponse;
 }): EvaluationPayload {
@@ -173,8 +173,10 @@ function buildAiValidatedEvaluationRecord(params: {
       params.extraction.dimension_scores?.[dim.toLowerCase()] ??
       null;
 
+    // Governance (T-09): dimensions without verified evidence are NOT forced to 0.
+    const hasVerifiedEvidence = bucket.status === "EVIDENCE_FOUND" && bucket.quotes.length > 0;
     dimensionResults[dim] = {
-      level: typeof aiDimScore === "number" ? aiDimScore : null,
+      level: hasVerifiedEvidence && typeof aiDimScore === "number" ? aiDimScore : null,
       evidence_status: bucket.status,
       weight: 0,
       evidence_count: bucket.quotes.length,
@@ -190,7 +192,7 @@ function buildAiValidatedEvaluationRecord(params: {
     sufficiencyReasons.push("UNVERIFIED_AI_QUOTES_REJECTED");
   }
 
-  // Backend never fabricates a numeric score. Only store overall_score if provided by AI/ML.
+  // Backend never fabricates a numeric score. Only store overall_score if provided by AI/ML AND evidence is sufficient.
   const aiOverallScore =
     typeof params.extraction.overall_score === "number" &&
     Number.isFinite(params.extraction.overall_score)
@@ -201,13 +203,14 @@ function buildAiValidatedEvaluationRecord(params: {
     params.extraction.extraction_status !== "INSUFFICIENT_EVIDENCE" &&
     verification.verifiedQuotes.length > 0 &&
     (aiOverallScore !== null ||
-      params.extraction.extraction_status === "COMPLETED" && verification.rejectedEvidence.length === 0);
+      (params.extraction.extraction_status === "COMPLETED" &&
+        verification.rejectedEvidence.length === 0));
 
   return {
     status: (isSufficient ? "SUFFICIENT" : "INSUFFICIENT_EVIDENCE") as
       | "SUFFICIENT"
       | "INSUFFICIENT_EVIDENCE",
-    overallScore: aiOverallScore,
+    overallScore: isSufficient ? aiOverallScore : null,
     dimensionResults,
     verifiedQuotes: verification.verifiedQuotes,
     rejectedEvidence: verification.rejectedEvidence,
@@ -234,49 +237,6 @@ function buildAiValidatedEvaluationRecord(params: {
     promptVersion: params.extraction.prompt_version ?? null,
     modelManifestVersion: params.extraction.model_manifest_version,
     extractionJson: params.extraction as unknown as Record<string, unknown>
-  };
-}
-
-function buildAiUnavailableFallbackRecord(errorCode: string): EvaluationPayload {
-  const dimensionResults = {} as Record<CanonicalDimension, DimensionResult>;
-  for (const dim of CANONICAL_DIMENSIONS) {
-    dimensionResults[dim] = {
-      level: null,
-      evidence_status: "AMBIGUOUS",
-      weight: 0,
-      evidence_count: 0,
-      max_score: 100
-    };
-  }
-
-  return {
-    status: "INSUFFICIENT_EVIDENCE",
-    overallScore: null,
-    dimensionResults,
-    verifiedQuotes: [],
-    rejectedEvidence: [],
-    missingAspects: [
-      "Layanan evaluasi AI/ML sedang tidak tersedia sehingga evaluasi belum dapat diselesaikan."
-    ],
-    strengths: [],
-    weaknesses: [],
-    improvementTips: [
-      "Jawaban Anda tersimpan dengan aman. Anda dapat mencoba evaluasi ulang saat layanan AI/ML kembali tersedia."
-    ],
-    improvedExample: null,
-    feedback: {
-      summary: "Layanan AI/ML belum tersedia. Backend tidak membuat nilai atau evaluasi palsu.",
-      fallback_used: true,
-      error_code: errorCode
-    },
-    starAnalysis: null,
-    sufficiencyReasons: [`AI_UNAVAILABLE_${errorCode}`],
-    evaluatorSource: "ai_unavailable_unscored",
-    extractionStatus: `FAILED_${errorCode}`,
-    evaluationVersion: null,
-    promptVersion: null,
-    modelManifestVersion: null,
-    extractionJson: null
   };
 }
 
@@ -403,7 +363,6 @@ export async function createInterviewSession(
       .values({
         userId,
         interviewTargetId: linkedTarget?.id ?? null,
-        careerSlug: body.career_slug ?? null,
         targetRole,
         companyName,
         jobDescription,
@@ -864,7 +823,6 @@ export async function generateNextAdaptiveQuestion(
         .values({
           sessionId: session.id,
           turnOrder: nextTurnOrder,
-          questionId: null,
           questionVersion: q.question_version ?? `adaptive-turn-${nextTurnOrder}`,
           questionText: q.question_text,
           speaker: "interviewer",
@@ -1026,12 +984,31 @@ export async function resumeInterviewSession(userId: string, sessionId: string) 
 export async function completeInterviewSession(
   userId: string,
   sessionId: string,
-  context: { requestId: string; actorRole: string }
+  context: { requestId: string; actorRole: string; idempotencyKey?: string | null }
 ) {
   const session = await findSessionByIdForUser(userId, sessionId);
   if (!session) {
     throw new AppError("SESSION_NOT_FOUND", 404, "Interview session was not found.");
   }
+
+  let requestHash: string | null = null;
+  if (context.idempotencyKey) {
+    const idemCheck = await checkIdempotency({
+      userId,
+      scope: "interview.complete_session",
+      idempotencyKey: context.idempotencyKey,
+      payload: { session_id: session.id }
+    });
+    requestHash = idemCheck.requestHash;
+    if (idemCheck.hit) {
+      return {
+        session: formatSessionSummary(session),
+        already_completed: true,
+        idempotent_replay: true
+      };
+    }
+  }
+
   if (["cancelled", "failed"].includes(session.status)) {
     throw new AppError(
       "INVALID_SESSION_TRANSITION",
@@ -1042,34 +1019,68 @@ export async function completeInterviewSession(
   if (session.status === "completed") {
     return {
       session: formatSessionSummary(session),
-      already_completed: true
+      already_completed: true,
+      idempotent_replay: false
     };
   }
 
   const now = new Date();
-  const updated = await db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
+    const locked = await lockSessionForUpdate(userId, session.id, tx);
+    if (!locked) {
+      throw new AppError("SESSION_NOT_FOUND", 404, "Interview session was not found.");
+    }
+    if (["cancelled", "failed"].includes(locked.status)) {
+      throw new AppError(
+        "INVALID_SESSION_TRANSITION",
+        409,
+        `Sessions in '${locked.status}' status cannot be completed.`
+      );
+    }
+    if (locked.status === "completed") {
+      return { row: locked, alreadyCompleted: true };
+    }
+
     const [row] = await tx
       .update(interviewSessions)
       .set({
         status: "completed",
-        startedAt: session.startedAt ?? now,
+        startedAt: locked.startedAt ?? now,
         pausedAt: null,
-        completedAt: session.completedAt ?? now,
+        completedAt: locked.completedAt ?? now,
         lastActivityAt: now,
         updatedAt: now
       })
-      .where(eq(interviewSessions.id, session.id))
+      .where(eq(interviewSessions.id, locked.id))
       .returning();
 
-    const existingReport = await findReportBySessionForUser(session.id, userId, tx);
+    const existingReport = await findReportBySessionForUser(locked.id, userId, tx);
     if (!existingReport) {
-      await tx.insert(interviewReports).values({
-        sessionId: session.id,
-        userId,
-        targetRole: session.targetRole,
-        status: "pending",
-        source: "session_completed_pending_ai"
-      });
+      await tx
+        .insert(interviewReports)
+        .values({
+          sessionId: locked.id,
+          userId,
+          targetRole: locked.targetRole,
+          status: "pending",
+          source: "session_completed_pending_ai"
+        })
+        .onConflictDoNothing();
+    }
+
+    if (context.idempotencyKey && requestHash) {
+      await saveIdempotencyRecord(
+        {
+          userId,
+          scope: "interview.complete_session",
+          idempotencyKey: context.idempotencyKey,
+          requestHash,
+          resourceType: "interview_session",
+          resourceId: locked.id,
+          responseStatus: 200
+        },
+        tx
+      );
     }
 
     await writeAuditLog(
@@ -1078,18 +1089,19 @@ export async function completeInterviewSession(
         actorRole: context.actorRole,
         action: "interview.session_completed",
         entityType: "interview_session",
-        entityId: session.id,
+        entityId: locked.id,
         requestId: context.requestId
       },
       tx
     );
 
-    return row ?? session;
+    return { row: row ?? locked, alreadyCompleted: false };
   });
 
   return {
-    session: formatSessionSummary(updated),
-    already_completed: false
+    session: formatSessionSummary(result.row),
+    already_completed: result.alreadyCompleted,
+    idempotent_replay: false
   };
 }
 
@@ -1180,7 +1192,6 @@ export async function addInterviewTurn(
       .values({
         sessionId: session.id,
         turnOrder: nextOrder,
-        questionId: null,
         questionVersion: body.question_version ?? null,
         questionText: body.question_text,
         speaker: body.speaker,
@@ -1325,10 +1336,13 @@ async function evaluateAttemptInternal(params: {
   actorRole: string;
   requestId: string;
   idempotencyKey: string;
-  allowFallback: boolean;
+  idempotencyPersistence?: {
+    scope: string;
+    idempotencyKey: string;
+    requestHash: string;
+  };
 }) {
-  const { attempt, turn, session, userId, actorRole, requestId, idempotencyKey, allowFallback } =
-    params;
+  const { attempt, turn, session, userId, actorRole, requestId, idempotencyKey } = params;
 
   const rubricVersion =
     session.rubricVersion ?? (await findOptionalActiveRubricVersion(env.isProduction));
@@ -1336,10 +1350,26 @@ async function evaluateAttemptInternal(params: {
     session.modelManifestVersion ?? (await findActiveModelManifestVersion(env.isProduction));
 
   const now = new Date();
-  await db
+  const [claimed] = await db
     .update(interviewTurnAttempts)
     .set({ status: "evaluating", submittedAt: attempt.submittedAt ?? now, updatedAt: now })
-    .where(eq(interviewTurnAttempts.id, attempt.id));
+    .where(
+      and(
+        eq(interviewTurnAttempts.id, attempt.id),
+        eq(interviewTurnAttempts.userId, userId),
+        ne(interviewTurnAttempts.status, "evaluating")
+      )
+    )
+    .returning({ id: interviewTurnAttempts.id });
+
+  if (!claimed) {
+    throw new AppError(
+      "EVALUATION_IN_PROGRESS",
+      409,
+      "This attempt is currently being evaluated.",
+      { retryable: true }
+    );
+  }
 
   await db
     .update(interviewTurns)
@@ -1347,7 +1377,6 @@ async function evaluateAttemptInternal(params: {
     .where(eq(interviewTurns.id, turn.id));
 
   let evalPayload: EvaluationPayload;
-  let aiFailedErrorCode: string | null = null;
 
   try {
     const extraction = await evaluateEvidenceWithAi(
@@ -1382,36 +1411,31 @@ async function evaluateAttemptInternal(params: {
       error instanceof AiServiceError
         ? error
         : new AiServiceError("AI_SERVICE_UNREACHABLE", "AI evaluation failed.", 503, true);
-    aiFailedErrorCode = aiErr.code;
 
-    if (!allowFallback) {
-      const failedAt = new Date();
-      await db.transaction(async (tx) => {
-        await tx
-          .update(interviewTurnAttempts)
-          .set({
-            status: "evaluation_failed",
-            lastErrorCode: aiErr.code,
-            updatedAt: failedAt
-          })
-          .where(eq(interviewTurnAttempts.id, attempt.id));
+    const failedAt = new Date();
+    await db.transaction(async (tx) => {
+      await tx
+        .update(interviewTurnAttempts)
+        .set({
+          status: "evaluation_failed",
+          lastErrorCode: aiErr.code,
+          updatedAt: failedAt
+        })
+        .where(eq(interviewTurnAttempts.id, attempt.id));
 
-        await tx
-          .update(interviewTurns)
-          .set({
-            status: "pending",
-            errorCode: aiErr.code,
-            updatedAt: failedAt
-          })
-          .where(eq(interviewTurns.id, turn.id));
-      });
+      await tx
+        .update(interviewTurns)
+        .set({
+          status: "pending",
+          errorCode: aiErr.code,
+          updatedAt: failedAt
+        })
+        .where(eq(interviewTurns.id, turn.id));
+    });
 
-      throw new AppError(aiErr.code, aiErr.statusCode ?? 503, aiErr.message, {
-        retryable: aiErr.retryable
-      });
-    }
-
-    evalPayload = buildAiUnavailableFallbackRecord(aiErr.code);
+    throw new AppError(aiErr.code, aiErr.statusCode ?? 503, aiErr.message, {
+      retryable: aiErr.retryable
+    });
   }
 
   return db.transaction(async (tx) => {
@@ -1449,9 +1473,7 @@ async function evaluateAttemptInternal(params: {
         extractionStatus: evalPayload.extractionStatus,
         evaluationVersion: evalPayload.evaluationVersion,
         rubricVersion,
-        modelManifestVersion: aiFailedErrorCode
-          ? null
-          : (evalPayload.modelManifestVersion ?? modelManifestVersion),
+        modelManifestVersion: evalPayload.modelManifestVersion ?? modelManifestVersion,
         promptVersion: evalPayload.promptVersion,
         transcriptVersion: attempt.transcriptVersion,
         transcriptHash: attempt.transcriptHash,
@@ -1461,45 +1483,25 @@ async function evaluateAttemptInternal(params: {
     if (!createdEval) throw new Error("Failed to save turn evaluation.");
 
     const evaluatedAt = new Date();
-    if (aiFailedErrorCode) {
-      await tx
-        .update(interviewTurnAttempts)
-        .set({
-          status: "evaluation_failed",
-          lastErrorCode: aiFailedErrorCode,
-          updatedAt: evaluatedAt
-        })
-        .where(eq(interviewTurnAttempts.id, attempt.id));
+    await tx
+      .update(interviewTurnAttempts)
+      .set({
+        status: "evaluated",
+        lastErrorCode: null,
+        evaluatedAt,
+        updatedAt: evaluatedAt
+      })
+      .where(eq(interviewTurnAttempts.id, attempt.id));
 
-      await tx
-        .update(interviewTurns)
-        .set({
-          status: "pending",
-          errorCode: aiFailedErrorCode,
-          updatedAt: evaluatedAt
-        })
-        .where(eq(interviewTurns.id, turn.id));
-    } else {
-      await tx
-        .update(interviewTurnAttempts)
-        .set({
-          status: "evaluated",
-          lastErrorCode: null,
-          evaluatedAt,
-          updatedAt: evaluatedAt
-        })
-        .where(eq(interviewTurnAttempts.id, attempt.id));
-
-      await tx
-        .update(interviewTurns)
-        .set({
-          status: "evaluated",
-          errorCode: null,
-          completedAt: turn.completedAt ?? evaluatedAt,
-          updatedAt: evaluatedAt
-        })
-        .where(eq(interviewTurns.id, turn.id));
-    }
+    await tx
+      .update(interviewTurns)
+      .set({
+        status: "evaluated",
+        errorCode: null,
+        completedAt: turn.completedAt ?? evaluatedAt,
+        updatedAt: evaluatedAt
+      })
+      .where(eq(interviewTurns.id, turn.id));
 
     const allTurns = await tx
       .select({ status: interviewTurns.status })
@@ -1522,6 +1524,21 @@ async function evaluateAttemptInternal(params: {
         updatedAt: evaluatedAt
       })
       .where(eq(interviewSessions.id, session.id));
+
+    if (params.idempotencyPersistence) {
+      await saveIdempotencyRecord(
+        {
+          userId,
+          scope: params.idempotencyPersistence.scope,
+          idempotencyKey: params.idempotencyPersistence.idempotencyKey,
+          requestHash: params.idempotencyPersistence.requestHash,
+          resourceType: "turn_evaluation",
+          resourceId: createdEval.id,
+          responseStatus: 201
+        },
+        tx
+      );
+    }
 
     await writeAuditLog(
       {
@@ -1552,7 +1569,6 @@ export async function submitAttemptForEvaluation(
   attemptId: string,
   options: {
     idempotencyKey: string;
-    allowFallback: boolean;
     requestId: string;
     actorRole: string;
   }
@@ -1622,17 +1638,11 @@ export async function submitAttemptForEvaluation(
     actorRole: options.actorRole,
     requestId: options.requestId,
     idempotencyKey: options.idempotencyKey,
-    allowFallback: options.allowFallback
-  });
-
-  await saveIdempotencyRecord({
-    userId,
-    scope: "interview.submit_attempt",
-    idempotencyKey: options.idempotencyKey,
-    requestHash: idemCheck.requestHash,
-    resourceType: "turn_evaluation",
-    resourceId: evaluation.id,
-    responseStatus: 201
+    idempotencyPersistence: {
+      scope: "interview.submit_attempt",
+      idempotencyKey: options.idempotencyKey,
+      requestHash: idemCheck.requestHash
+    }
   });
 
   return {
@@ -1722,20 +1732,15 @@ export async function retryAttemptEvaluation(
     actorRole: options.actorRole,
     requestId: options.requestId,
     idempotencyKey: resolvedKey,
-    allowFallback: false
+    idempotencyPersistence:
+      options.idempotencyKey && requestHash
+        ? {
+            scope: "interview.retry_attempt",
+            idempotencyKey: options.idempotencyKey,
+            requestHash
+          }
+        : undefined
   });
-
-  if (options.idempotencyKey && requestHash) {
-    await saveIdempotencyRecord({
-      userId,
-      scope: "interview.retry_attempt",
-      idempotencyKey: options.idempotencyKey,
-      requestHash,
-      resourceType: "turn_evaluation",
-      resourceId: evaluation.id,
-      responseStatus: 201
-    });
-  }
 
   return {
     status: 201 as const,
@@ -1768,38 +1773,125 @@ export async function getAttemptEvaluationStatus(userId: string, attemptId: stri
 export async function requestSessionReportEvaluation(
   userId: string,
   sessionId: string,
-  context: { requestId: string; actorRole: string; requestAiReport: boolean }
+  context: {
+    requestId: string;
+    actorRole: string;
+    requestAiReport: boolean;
+    idempotencyKey?: string | null;
+  }
 ) {
   const session = await findSessionByIdForUser(userId, sessionId);
   if (!session) {
     throw new AppError("SESSION_NOT_FOUND", 404, "Interview session was not found.");
   }
 
-  const [turns, attempts, evaluations] = await Promise.all([
-    listTurnsBySession(session.id),
-    listAttemptsBySessionForUser(session.id, userId),
-    listEvaluationsBySessionForUser(session.id, userId)
-  ]);
+  let requestHash: string | null = null;
+  if (context.idempotencyKey) {
+    const idemCheck = await checkIdempotency({
+      userId,
+      scope: "interview.generate_report",
+      idempotencyKey: context.idempotencyKey,
+      payload: { session_id: session.id, request_ai_report: context.requestAiReport }
+    });
+    requestHash = idemCheck.requestHash;
+    if (idemCheck.hit) {
+      const existingByIdem = await findReportBySessionForUser(session.id, userId);
+      if (existingByIdem && existingByIdem.status === "completed") {
+        return {
+          report_id: existingByIdem.id,
+          session_id: session.id,
+          status: existingByIdem.status,
+          overall_score: existingByIdem.overallScore ?? null,
+          generated_at: existingByIdem.generatedAt?.toISOString() ?? null,
+          idempotent_replay: true
+        };
+      }
+    }
+  }
 
-  const latestEvalByTurn = new Map<string, EvaluationRow>();
-  for (const ev of evaluations) {
-    latestEvalByTurn.set(ev.turnId, ev);
-  }
-  const latestAttemptByTurn = new Map<string, AttemptRow>();
-  for (const att of attempts) {
-    latestAttemptByTurn.set(att.turnId, att);
-  }
+  const existingReport = await findReportBySessionForUser(session.id, userId);
 
   if (!context.requestAiReport) {
-    const existing = await findReportBySessionForUser(session.id, userId);
     return {
-      status: existing?.status ?? "pending",
-      report_id: existing?.id ?? null,
-      session_id: session.id
+      status: existingReport?.status ?? "pending",
+      report_id: existingReport?.id ?? null,
+      session_id: session.id,
+      idempotent_replay: false
     };
   }
 
+  // One finalization produces one authoritative report: retrying after completion replays it without calling AI again.
+  if (
+    existingReport &&
+    existingReport.status === "completed" &&
+    existingReport.source === "ai_service"
+  ) {
+    if (context.idempotencyKey && requestHash) {
+      await saveIdempotencyRecord({
+        userId,
+        scope: "interview.generate_report",
+        idempotencyKey: context.idempotencyKey,
+        requestHash,
+        resourceType: "interview_report",
+        resourceId: existingReport.id,
+        responseStatus: 200
+      });
+    }
+    return {
+      report_id: existingReport.id,
+      session_id: session.id,
+      status: existingReport.status,
+      overall_score: existingReport.overallScore ?? null,
+      generated_at: existingReport.generatedAt?.toISOString() ?? null,
+      idempotent_replay: true
+    };
+  }
+
+  if (activeReportGenerationSessions.has(session.id)) {
+    throw new AppError(
+      "REPORT_GENERATION_IN_PROGRESS",
+      409,
+      "Report generation is already in progress for this session.",
+      { retryable: true }
+    );
+  }
+
+  activeReportGenerationSessions.add(session.id);
   try {
+    const [turns, attempts, evaluations] = await Promise.all([
+      listTurnsBySession(session.id),
+      listAttemptsBySessionForUser(session.id, userId),
+      listEvaluationsBySessionForUser(session.id, userId)
+    ]);
+
+    const latestEvalByTurn = new Map<string, EvaluationRow>();
+    for (const ev of evaluations) {
+      latestEvalByTurn.set(ev.turnId, ev);
+    }
+    const latestAttemptByTurn = new Map<string, AttemptRow>();
+    for (const att of attempts) {
+      latestAttemptByTurn.set(att.turnId, att);
+    }
+
+    const turnPayload = turns.map((t) => {
+      const att = latestAttemptByTurn.get(t.id);
+      const ev = latestEvalByTurn.get(t.id);
+      return {
+        turn_id: t.id,
+        turn_order: t.turnOrder,
+        question_text: t.questionText,
+        transcript: att?.transcriptText ?? null,
+        evaluation_status: ev?.status ?? null,
+        overall_score: ev?.overallScore ?? null
+      };
+    });
+    const reportInputDigest = sha256Hex(
+      JSON.stringify({
+        session_id: session.id,
+        turn_eval_ids: turns.map((t) => latestEvalByTurn.get(t.id)?.id ?? null)
+      })
+    ).slice(0, 16);
+
     const aiReport = await generateSessionReportWithAi(
       {
         request_id: context.requestId,
@@ -1809,47 +1901,25 @@ export async function requestSessionReportEvaluation(
         experience_level: session.experienceLevel,
         interview_type: session.interviewType,
         locale: session.locale,
-        turns: turns.map((t) => {
-          const att = latestAttemptByTurn.get(t.id);
-          const ev = latestEvalByTurn.get(t.id);
-          return {
-            turn_id: t.id,
-            turn_order: t.turnOrder,
-            question_text: t.questionText,
-            transcript: att?.transcriptText ?? null,
-            evaluation_status: ev?.status ?? null,
-            overall_score: ev?.overallScore ?? null
-          };
-        })
+        turns: turnPayload
       },
-      { requestId: context.requestId, idempotencyKey: `report-${session.id}-${context.requestId}` }
+      { requestId: context.requestId, idempotencyKey: `report-${session.id}-${reportInputDigest}` }
     );
 
     const now = new Date();
-    const saved = await db
-      .insert(interviewReports)
-      .values({
-        sessionId: session.id,
-        userId,
-        targetRole: session.targetRole,
-        status: "completed",
-        overallScore: aiReport.overall_score ?? null,
-        dimensionScoresJson: aiReport.dimension_scores,
-        strengthsJson: aiReport.strengths,
-        weaknessesJson: aiReport.weaknesses,
-        improvementSuggestionsJson: aiReport.improvement_suggestions,
-        summaryText: aiReport.summary_text ?? null,
-        starAnalysisJson: aiReport.star_analysis ?? null,
-        evaluationVersion: aiReport.evaluation_version ?? null,
-        rubricVersion: session.rubricVersion,
-        modelManifestVersion: aiReport.model_manifest_version ?? session.modelManifestVersion,
-        source: "ai_service",
-        generatedAt: now,
-        updatedAt: now
-      })
-      .onConflictDoUpdate({
-        target: interviewReports.sessionId,
-        set: {
+    const persisted = await db.transaction(async (tx) => {
+      await lockSessionForUpdate(userId, session.id, tx);
+      const current = await findReportBySessionForUser(session.id, userId, tx);
+      if (current && current.status === "completed" && current.source === "ai_service") {
+        return { row: current, replayed: true };
+      }
+
+      const [saved] = await tx
+        .insert(interviewReports)
+        .values({
+          sessionId: session.id,
+          userId,
+          targetRole: session.targetRole,
           status: "completed",
           overallScore: aiReport.overall_score ?? null,
           dimensionScoresJson: aiReport.dimension_scores,
@@ -1859,29 +1929,71 @@ export async function requestSessionReportEvaluation(
           summaryText: aiReport.summary_text ?? null,
           starAnalysisJson: aiReport.star_analysis ?? null,
           evaluationVersion: aiReport.evaluation_version ?? null,
+          rubricVersion: session.rubricVersion,
           modelManifestVersion: aiReport.model_manifest_version ?? session.modelManifestVersion,
           source: "ai_service",
           generatedAt: now,
           updatedAt: now
-        }
-      })
-      .returning();
+        })
+        .onConflictDoUpdate({
+          target: interviewReports.sessionId,
+          set: {
+            status: "completed",
+            overallScore: aiReport.overall_score ?? null,
+            dimensionScoresJson: aiReport.dimension_scores,
+            strengthsJson: aiReport.strengths,
+            weaknessesJson: aiReport.weaknesses,
+            improvementSuggestionsJson: aiReport.improvement_suggestions,
+            summaryText: aiReport.summary_text ?? null,
+            starAnalysisJson: aiReport.star_analysis ?? null,
+            evaluationVersion: aiReport.evaluation_version ?? null,
+            modelManifestVersion: aiReport.model_manifest_version ?? session.modelManifestVersion,
+            source: "ai_service",
+            generatedAt: now,
+            updatedAt: now
+          }
+        })
+        .returning();
 
-    await writeAuditLog({
-      actorUserId: userId,
-      actorRole: context.actorRole,
-      action: "interview.report_generated",
-      entityType: "interview_report",
-      entityId: saved[0]?.id ?? session.id,
-      requestId: context.requestId
+      if (!saved) throw new Error("Failed to persist interview report.");
+
+      if (context.idempotencyKey && requestHash) {
+        await saveIdempotencyRecord(
+          {
+            userId,
+            scope: "interview.generate_report",
+            idempotencyKey: context.idempotencyKey,
+            requestHash,
+            resourceType: "interview_report",
+            resourceId: saved.id,
+            responseStatus: 200
+          },
+          tx
+        );
+      }
+
+      await writeAuditLog(
+        {
+          actorUserId: userId,
+          actorRole: context.actorRole,
+          action: "interview.report_generated",
+          entityType: "interview_report",
+          entityId: saved.id,
+          requestId: context.requestId
+        },
+        tx
+      );
+
+      return { row: saved, replayed: false };
     });
 
     return {
-      report_id: saved[0]?.id ?? null,
+      report_id: persisted.row.id,
       session_id: session.id,
       status: "completed",
-      overall_score: saved[0]?.overallScore ?? null,
-      generated_at: now.toISOString()
+      overall_score: persisted.row.overallScore ?? null,
+      generated_at: persisted.row.generatedAt?.toISOString() ?? now.toISOString(),
+      idempotent_replay: persisted.replayed
     };
   } catch (error) {
     const aiErr =
@@ -1889,22 +2001,28 @@ export async function requestSessionReportEvaluation(
         ? error
         : new AiServiceError("AI_SERVICE_UNREACHABLE", "AI report generation failed.", 503, true);
 
-    await db
-      .insert(interviewReports)
-      .values({
-        sessionId: session.id,
-        userId,
-        targetRole: session.targetRole,
-        status: "failed",
-        source: "ai_service"
-      })
-      .onConflictDoUpdate({
-        target: interviewReports.sessionId,
-        set: { status: "failed", updatedAt: new Date() }
-      });
+    // Never overwrite an already-completed authoritative report on failure.
+    const current = await findReportBySessionForUser(session.id, userId);
+    if (!current || current.status !== "completed") {
+      await db
+        .insert(interviewReports)
+        .values({
+          sessionId: session.id,
+          userId,
+          targetRole: session.targetRole,
+          status: "failed",
+          source: "ai_service"
+        })
+        .onConflictDoUpdate({
+          target: interviewReports.sessionId,
+          set: { status: "failed", updatedAt: new Date() }
+        });
+    }
 
     throw new AppError(aiErr.code, aiErr.statusCode ?? 503, aiErr.message, {
       retryable: aiErr.retryable
     });
+  } finally {
+    activeReportGenerationSessions.delete(session.id);
   }
 }

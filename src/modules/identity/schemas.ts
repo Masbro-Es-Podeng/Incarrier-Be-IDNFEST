@@ -14,10 +14,13 @@ export const experienceLevelSchema = z.enum([
   "advanced"
 ]);
 
-const localeSchema = z
-  .string()
-  .trim()
-  .regex(/^[a-z]{2}-[A-Z]{2}$/, "Locale must look like 'id-ID'.");
+export const supportedLocaleSchema = z.enum(["id-ID", "en-US"], {
+  errorMap: () => ({
+    message: "Unsupported locale. Supported locales are 'id-ID' and 'en-US'."
+  })
+});
+
+const localeSchema = supportedLocaleSchema;
 
 export const profileFieldsSchema = z
   .object({

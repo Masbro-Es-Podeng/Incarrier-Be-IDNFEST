@@ -20,9 +20,15 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
 
     const supportedPaths = new Set([
       "/internal/v1/evidence-extractions",
-      "/internal/v1/interview/questions",
       "/internal/v1/interview/next-question",
-      "/internal/v1/interview/reports"
+      "/internal/v1/interview/reports",
+      "/internal/ai/v1/learning-path/generate",
+      "/internal/ai/v1/learning-path/grade-test",
+      "/internal/ai/v1/coaching/review",
+      "/internal/ai/v1/coaching/summary",
+      "/internal/ai/v1/coaching/instructor",
+      "/internal/ai/v1/tracking/analyze",
+      "/internal/ai/v1/assessment/realtime"
     ]);
 
     if (req.method !== "POST" || !req.url || !supportedPaths.has(req.url)) {
@@ -31,8 +37,11 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
       return;
     }
 
+    const apiKeyHeader = req.headers["x-internal-api-key"];
     const authHeader = req.headers.authorization;
-    if (authHeader !== `Bearer ${expectedKey}`) {
+    const validKey =
+      apiKeyHeader === expectedKey || authHeader === `Bearer ${expectedKey}`;
+    if (!validKey) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid API key" } }));
       return;
@@ -53,6 +62,338 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
       }
 
       const requestId = String(body.request_id ?? "mock-req");
+
+      if (
+        req.url === "/internal/ai/v1/coaching/review" ||
+        req.url === "/internal/ai/v1/coaching/summary" ||
+        req.url === "/internal/ai/v1/coaching/instructor"
+      ) {
+        const targetRole = String(body.target_role ?? "General");
+        const userQuestion = String(body.user_question ?? "");
+        const marker = `${targetRole} ${userQuestion}`;
+
+        if (marker.includes("[[MOCK_COACHING_FAIL]]")) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { code: "LLM_UNAVAILABLE", message: "Coaching LLM unavailable" }
+            })
+          );
+          return;
+        }
+        if (marker.includes("[[MOCK_COACHING_INVALID]]")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ request_id: requestId, invalid_coaching: true }));
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const turns = Array.isArray(body.turns) ? body.turns : [];
+        const provenance = {
+          data_source: "realtime_actual_data",
+          evaluated_at: nowIso,
+          captured_at: null,
+          is_final: true,
+          records_processed: Math.max(1, turns.length),
+          verified_quotes_count: 2,
+          unverified_quotes_discarded: 0,
+          grounded_only: true
+        };
+        const metadata = {
+          model: "mock-coaching-v1",
+          prompt_version: "coaching_assistant_v1",
+          rubric_version: "rubric_star_v1",
+          extractor_version: "0.1.0"
+        };
+
+        if (req.url === "/internal/ai/v1/coaching/review") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              request_id: requestId,
+              session_id: body.session_id ?? null,
+              verdict: "NEEDS_IMPROVEMENT",
+              overall_score: 79,
+              dimension_reviews: [
+                {
+                  dimension: "action",
+                  score_0_to_4: 3,
+                  score_0_to_100: 75,
+                  status: "SUPPORTED",
+                  rating_label: "Cukup Baik",
+                  verified_quotes: ["Saya merancang ulang alur query"],
+                  comment: "Langkah personal sudah jelas dan dapat diperdalam."
+                }
+              ],
+              strengths: ["Konteks proyek dijelaskan cukup runtut."],
+              improvement_areas: ["Tambahkan metrik dampak pada bagian Result."],
+              detected_mistakes: [
+                {
+                  code: "VAGUE_OR_UNMEASURED_RESULT",
+                  dimension: "result",
+                  severity: "medium",
+                  title: "Hasil belum terukur",
+                  explanation: "Dampak akhir belum memuat angka atau perubahan konkret.",
+                  evidence_excerpt: null,
+                  correction_instruction: "Sebutkan metrik sebelum dan sesudah perbaikan.",
+                  before_after_template: "Sebelum: [kondisi]. Sesudah: [dampak terukur]."
+                }
+              ],
+              actionable_checklist: ["Tambahkan angka dampak pada penutup STAR."],
+              review_narrative:
+                "Struktur STAR sudah terbangun; perkuat bagian Result agar lebih konkret.",
+              source: "llm_validated",
+              limitations: ["Output coaching tambahan, bukan skor resmi."],
+              validation_warnings: [],
+              data_provenance: provenance,
+              metadata
+            })
+          );
+          return;
+        }
+
+        if (req.url === "/internal/ai/v1/coaching/summary") {
+          const style = String(body.style ?? "brief");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              request_id: requestId,
+              session_id: body.session_id ?? null,
+              style,
+              executive_summary: `Ringkasan (${style}) berdasarkan bukti jawaban sesi untuk ${targetRole}.`,
+              key_points: ["Alur Situation dan Action sudah terlihat."],
+              verified_highlights: ["Tindakan personal disebutkan secara eksplisit."],
+              top_gaps: ["Dampak terukur pada Result masih perlu diperkuat."],
+              next_focus: "Latih penutupan Result dengan metrik konkret.",
+              metrics: {
+                total_turns: Math.max(1, turns.length),
+                scored_turns: Math.max(1, turns.length),
+                insufficient_turns: 0,
+                average_score: 82,
+                strongest_dimension: "action",
+                weakest_dimension: "result"
+              },
+              source: "llm_validated",
+              validation_warnings: [],
+              data_provenance: provenance,
+              metadata
+            })
+          );
+          return;
+        }
+
+        // /internal/ai/v1/coaching/instructor
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            request_id: requestId,
+            turn_id: body.turn_id ?? null,
+            overall_status: "SCORED",
+            overall_score: 78,
+            mistakes: [
+              {
+                code: "VAGUE_OR_UNMEASURED_RESULT",
+                dimension: "result",
+                severity: "medium",
+                title: "Result masih umum",
+                explanation: "Tambahkan metrik konkret setelah tindakan dilakukan.",
+                evidence_excerpt: null,
+                correction_instruction: "Jelaskan perubahan kuantitatif atau kualitatif nyata.",
+                before_after_template: "Setelah [aksi], [metrik] membaik dari [X] menjadi [Y]."
+              }
+            ],
+            mistake_count_by_severity: { high: 0, medium: 1, low: 0 },
+            instructor_guidance:
+              "Fokus memperjelas kontribusi personal dan hasil terukur di akhir jawaban.",
+            step_by_step_fix: [
+              "Sebutkan peran pribadimu secara eksplisit.",
+              "Tutup dengan dampak terukur."
+            ],
+            practice_drill: "Ulangi jawaban ini dalam 90 detik dengan 1 angka dampak nyata.",
+            answer_structure_template:
+              "Situation: [konteks] -> Task: [tanggung jawab] -> Action: [langkah] -> Result: [dampak].",
+            source: "llm_validated",
+            validation_warnings: [],
+            data_provenance: provenance,
+            metadata
+          })
+        );
+        return;
+      }
+
+      if (req.url === "/internal/ai/v1/assessment/realtime") {
+        const transcript = String(body.transcript ?? "");
+        if (transcript.includes("[[MOCK_RT_FAIL]]")) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { code: "LLM_TIMEOUT", message: "Realtime assessment unavailable" }
+            })
+          );
+          return;
+        }
+        const words = transcript.trim().split(/\s+/).filter(Boolean);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            request_id: requestId,
+            session_id: String(body.session_id ?? "s"),
+            turn_id: String(body.turn_id ?? "t"),
+            assessment_status: "STREAMING_PARTIAL",
+            overall_score: 77,
+            rubric_score_0_to_4: 3.1,
+            dimension_scores: {},
+            delivery_metrics: {
+              word_count: words.length,
+              speaking_duration_seconds: null,
+              words_per_minute: null,
+              pacing_status: "not_measured",
+              filler_word_count: 0,
+              filler_words_found: [],
+              filler_ratio_percent: 0,
+              star_coverage_ratio: 0.5,
+              response_latency_ms: null,
+              pause_count: null
+            },
+            live_mistakes: [
+              {
+                code: "VAGUE_OR_UNMEASURED_RESULT",
+                dimension: "result",
+                severity: "medium",
+                title: "Tambahkan hasil konkret",
+                explanation: "Sebutkan dampak terukur dari langkah yang kamu ambil.",
+                evidence_excerpt: null,
+                correction_instruction: "Lengkapi bagian Result.",
+                before_after_template: "Hasilnya: [metrik/perubahan nyata]."
+              }
+            ],
+            suggested_probe: {
+              probe_id: "probe-result-1",
+              dimension: "result",
+              prompt: "Apa dampak atau hasil akhir yang bisa diukur dari langkahmu?"
+            },
+            session_snapshot: {
+              session_turn_count: 1,
+              scored_turn_count: 0,
+              live_session_average_score: 77,
+              delta_vs_previous_turn: null,
+              live_trend: "insufficient_data"
+            },
+            data_provenance: {
+              data_source: "realtime_actual_data",
+              evaluated_at: new Date().toISOString(),
+              captured_at: null,
+              is_final: false,
+              records_processed: 1,
+              verified_quotes_count: 0,
+              unverified_quotes_discarded: 0,
+              grounded_only: true
+            },
+            metadata: {
+              model: "mock-realtime-v1",
+              prompt_version: "realtime_v1",
+              rubric_version: "rubric_star_v1",
+              extractor_version: "0.1.0"
+            }
+          })
+        );
+        return;
+      }
+
+      if (req.url === "/internal/ai/v1/tracking/analyze") {
+        const targetRole = String(body.target_role ?? "General");
+        if (targetRole.includes("[[MOCK_TRACKING_FAIL]]")) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { code: "UNAVAILABLE", message: "Tracking unavailable" }
+            })
+          );
+          return;
+        }
+        const records = Array.isArray(body.records)
+          ? (body.records as Array<Record<string, unknown>>)
+          : [];
+        const scored = records.filter((r) => typeof r.overall_score === "number");
+        const scores = scored.map((r) => Number(r.overall_score));
+        const earliest = scores.length > 0 ? scores[0]! : null;
+        const latest = scores.length > 0 ? scores[scores.length - 1]! : null;
+        const avg =
+          scores.length > 0
+            ? Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) / 100
+            : null;
+        const delta =
+          earliest !== null && latest !== null
+            ? Math.round((latest - earliest) * 100) / 100
+            : null;
+        const trend =
+          scores.length < 2
+            ? "insufficient_data"
+            : delta !== null && delta > 2
+              ? "improving"
+              : delta !== null && delta < -2
+                ? "declining"
+                : "stable";
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            request_id: requestId,
+            user_id: String(body.user_id ?? "u"),
+            target_role: targetRole,
+            total_records: records.length,
+            scored_records: scored.length,
+            insufficient_records: records.length - scored.length,
+            trend,
+            score_summary: {
+              latest_score: latest,
+              earliest_score: earliest,
+              average_score: avg,
+              best_score: scores.length > 0 ? Math.max(...scores) : null,
+              lowest_score: scores.length > 0 ? Math.min(...scores) : null,
+              delta_from_start: delta,
+              recent_vs_previous_delta: delta
+            },
+            dimension_progress: [
+              {
+                dimension: "action",
+                attempts: scored.length,
+                average_score: 86,
+                latest_score: 90,
+                delta: 4,
+                mastery_level: "strong",
+                trend: "improving"
+              }
+            ],
+            strongest_dimensions: ["action"],
+            weakest_dimensions: ["result"],
+            recurring_mistakes: [],
+            readiness_level: scores.length >= 2 ? "almost_ready" : "insufficient_data",
+            recommended_focus_dimensions: ["result"],
+            timeline: records.map((r) => ({
+              record_id: String(r.record_id),
+              recorded_at: String(r.recorded_at),
+              record_type: String(r.record_type ?? "interview_session"),
+              overall_score: typeof r.overall_score === "number" ? r.overall_score : null,
+              evaluation_status: r.evaluation_status ? String(r.evaluation_status) : null
+            })),
+            insights: [
+              `Tren historis berdasarkan ${scored.length} sesi kompatibel berstatus ${trend}.`
+            ],
+            data_provenance: {
+              data_source: "realtime_actual_data",
+              evaluated_at: new Date().toISOString(),
+              captured_at: null,
+              is_final: true,
+              records_processed: records.length,
+              verified_quotes_count: 0,
+              unverified_quotes_discarded: 0,
+              grounded_only: true
+            }
+          })
+        );
+        return;
+      }
 
       if (req.url === "/internal/v1/interview/next-question") {
         const ctx = (body.interview_context ?? {}) as Record<string, unknown>;
@@ -162,26 +503,185 @@ export function createMockAiServer(options: { expectedApiKey?: string } = {}) {
         return;
       }
 
-      if (req.url === "/internal/v1/interview/questions") {
-        const total = Math.min(Math.max(Number(body.total_questions ?? 3), 1), 10);
-        const targetRole = String(body.target_role ?? "Kandidat");
-        const questions = Array.from({ length: total }, (_, idx) => ({
-          turn_order: idx + 1,
-          question_text: `[Mock AI Question ${idx + 1}] Ceritakan pengalamanmu yang relevan untuk posisi ${targetRole}.`,
-          question_type: idx === 0 ? "introduction" : "experience",
-          level: "entry",
-          probes: ["Apa peran spesifikmu?", "Apa hasil yang dicapai?"],
-          competency_tags: ["star", "communication"],
-          question_version: "mock-ai-q-v1",
-          is_follow_up: false
-        }));
+      if (req.url === "/internal/ai/v1/learning-path/generate") {
+        const targetRole = String(body.target_role ?? "Backend Developer");
+        const experienceLevel = String(body.experience_level ?? "entry");
+        const language = String(body.language ?? "id");
+        const weakDims = Array.isArray(body.weak_dimensions) && body.weak_dimensions.length > 0
+          ? body.weak_dimensions.map(String)
+          : ["result", "action"];
+
+        const sendLearningPathResponse = () => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              request_id: requestId,
+              path_id: `lp-mock-${requestId}`,
+              target_role: targetRole,
+              experience_level: experienceLevel,
+              language,
+              summary: `Jalur belajar personal untuk ${targetRole} berdasarkan kelemahan evaluasi aktual.`,
+              focus_dimensions: weakDims,
+              estimated_total_minutes: 30,
+              modules: [
+                {
+                  module_id: "mod-result-1",
+                  order: 1,
+                  title: "Memperkuat Dampak Terukur (Result)",
+                  target_dimension: weakDims[0] ?? "result",
+                  priority: "high",
+                  objective: "Menyajikan metrik hasil sebelum dan sesudah implementasi.",
+                  estimated_minutes: 30,
+                  pass_threshold_score: 70,
+                  practice_tips: ["Sebutkan metrik terukur atau perubahan proses yang nyata."],
+                  test_items: [
+                    {
+                      item_id: "item-mcq-1",
+                      test_type: "multiple_choice",
+                      target_dimension: weakDims[0] ?? "result",
+                      difficulty: experienceLevel,
+                      prompt: "Manakah kalimat Result yang paling kuat dalam jawaban STAR?",
+                      context_excerpt: null,
+                      options: [
+                        { option_id: "A", text: "Hasilnya berjalan dengan cukup baik." },
+                        {
+                          option_id: "B",
+                          text: "Latensi API turun dari 1.2 detik menjadi 180 ms dan error 500 berkurang 95%."
+                        }
+                      ],
+                      correct_option_id: "B",
+                      explanation: "Opsi B menyertakan dampak kuantitatif yang jelas.",
+                      expected_elements: [],
+                      points: 50
+                    },
+                    {
+                      item_id: "item-star-1",
+                      test_type: "star_scenario",
+                      target_dimension: weakDims[0] ?? "result",
+                      difficulty: experienceLevel,
+                      prompt: "Tuliskan bagian Result dari proyek perbaikan performa yang pernah kamu kerjakan.",
+                      context_excerpt: null,
+                      options: [],
+                      correct_option_id: null,
+                      explanation: "Sertakan kondisi awal, perubahan, dan dampak nyata.",
+                      expected_elements: ["action", "result"],
+                      points: 50
+                    }
+                  ]
+                }
+              ],
+              answer_key_token: "mock-signed-token",
+              source: "llm_validated",
+              metadata: {
+                model_manifest_version: "mock-ai-model-v1",
+                prompt_version: "learning_path_test_v1",
+                rubric_version: "star-v1-id"
+              }
+            })
+          );
+        };
+
+        if (targetRole.includes("[[MOCK_LP_SLOW]]")) {
+          setTimeout(sendLearningPathResponse, 200);
+          return;
+        }
+        sendLearningPathResponse();
+        return;
+      }
+
+      if (req.url === "/internal/ai/v1/learning-path/grade-test") {
+        const items = Array.isArray(body.items)
+          ? (body.items as Array<Record<string, unknown>>)
+          : [];
+        const submissions = Array.isArray(body.submissions)
+          ? (body.submissions as Array<Record<string, unknown>>)
+          : [];
+        const subById = new Map(submissions.map((s) => [String(s.item_id ?? ""), s]));
+
+        let earnedTotal = 0;
+        let maxTotal = 0;
+        const itemResults = items.map((item) => {
+          const itemId = String(item.item_id ?? "");
+          const testType = String(item.test_type ?? "multiple_choice");
+          const maxPoints = Number(item.points ?? 10);
+          maxTotal += maxPoints;
+          const sub = subById.get(itemId);
+          if (!sub) {
+            return {
+              item_id: itemId,
+              test_type: testType,
+              target_dimension: String(item.target_dimension ?? "result"),
+              earned_points: 0,
+              max_points: maxPoints,
+              is_correct: false,
+              status: "UNANSWERED",
+              feedback: "Belum dijawab.",
+              verified_quotes: [],
+              mistakes: []
+            };
+          }
+          if (testType === "multiple_choice" || testType === "error_spotting") {
+            const correct = sub.selected_option_id === item.correct_option_id;
+            const earned = correct ? maxPoints : 0;
+            earnedTotal += earned;
+            return {
+              item_id: itemId,
+              test_type: testType,
+              target_dimension: String(item.target_dimension ?? "result"),
+              earned_points: earned,
+              max_points: maxPoints,
+              is_correct: correct,
+              status: correct ? "CORRECT" : "INCORRECT",
+              feedback: correct ? "Jawaban tepat." : "Pilihan belum tepat.",
+              verified_quotes: [],
+              mistakes: []
+            };
+          }
+          const text = String(sub.answer_text ?? "").trim();
+          const sufficient = text.split(/\s+/).length >= 10;
+          const earned = sufficient ? maxPoints : 0;
+          earnedTotal += earned;
+          return {
+            item_id: itemId,
+            test_type: testType,
+            target_dimension: String(item.target_dimension ?? "result"),
+            earned_points: earned,
+            max_points: maxPoints,
+            is_correct: null,
+            status: sufficient ? "SCORED" : "INSUFFICIENT_EVIDENCE",
+            feedback: sufficient
+              ? "Bukti tindakan dan hasil cukup spesifik."
+              : "Jawaban terlalu singkat untuk dinilai.",
+            verified_quotes: sufficient ? [text.slice(0, 80)] : [],
+            mistakes: []
+          };
+        });
+
+        const scorePct = maxTotal > 0 ? Math.round((earnedTotal / maxTotal) * 10000) / 100 : 0;
+        const threshold = Number(body.pass_threshold_score ?? 70);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
             request_id: requestId,
-            questions,
-            model_manifest_version: "mock-ai-model-v1",
-            prompt_version: "mock-q-prompt-v1"
+            path_id: String(body.path_id ?? "lp-mock"),
+            module_id: String(body.module_id ?? "mod-result-1"),
+            earned_points: earnedTotal,
+            max_points: maxTotal,
+            score_percentage: scorePct,
+            passed: scorePct >= threshold,
+            pass_threshold_score: threshold,
+            item_results: itemResults,
+            weak_dimensions_remaining: scorePct >= threshold ? [] : ["result"],
+            detected_mistakes: [],
+            next_recommendation:
+              scorePct >= threshold
+                ? "Lanjutkan ke simulasi wawancara ulang."
+                : "Perkuat bagian Result dengan metrik terukur.",
+            metadata: {
+              model_manifest_version: "mock-ai-model-v1",
+              prompt_version: "learning_path_test_v1"
+            }
           })
         );
         return;

@@ -1,16 +1,14 @@
+import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import app from "../src/app.js";
-import {
-  LEARNING_LESSONS,
-  isObjectiveActivity
-} from "../src/content/learning/index.js";
-import type { Activity } from "../src/content/learning/index.js";
+import { auth } from "../src/config/auth.js";
 import { db } from "../src/db/client.js";
-import { user as userTable } from "../src/db/schema/auth.js";
+import { account as accountTable, user as userTable } from "../src/db/schema/auth.js";
 import { interviewSessions, interviewTurns } from "../src/db/schema/interview.js";
+import { learningPathModuleAttempts, learningPaths } from "../src/db/schema/learning.js";
 import { createMockAiServer } from "./mock-ai-server.js";
 
 const MOCK_AI_KEY = "test-integration-ai-key";
@@ -22,7 +20,7 @@ async function req(
   path: string,
   options: {
     method?: string;
-    token?: string;
+    cookie?: string;
     body?: unknown;
     headers?: Record<string, string>;
   } = {}
@@ -30,8 +28,8 @@ async function req(
   const headers: Record<string, string> = {
     ...(options.headers ?? {})
   };
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
+  if (options.cookie) {
+    headers.Cookie = options.cookie;
   }
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -53,16 +51,46 @@ async function req(
   return { status: res.status, headers: res.headers, json };
 }
 
-async function registerUser(email: string, name: string, password = "Password123!") {
-  const res = await req("/api/auth/sign-up/email", {
-    method: "POST",
-    body: { email, name, password }
+/**
+ * Controlled test-only helper that creates a verified Google OAuth user and a signed
+ * Better Auth session cookie directly through Better Auth's internal adapter — without
+ * enabling password sign-up/sign-in or bearer tokens.
+ */
+async function createCookieSessionUser(
+  email: string,
+  name: string,
+  role: "user" | "admin" | "editor" = "user"
+) {
+  const ctx = await auth.$context;
+  const createdUser = await ctx.internalAdapter.createUser({
+    email,
+    name,
+    emailVerified: true
   });
-  expect(res.status).toBe(200);
-  const token =
-    (res.json.token as string | undefined) ?? res.headers.get("set-auth-token") ?? "";
-  expect(token.length).toBeGreaterThan(10);
-  return { token, user: res.json.user as { id: string; email: string; name: string } };
+
+  if (role !== "user") {
+    await db.update(userTable).set({ role }).where(eq(userTable.id, createdUser.id));
+  }
+
+  await db.insert(accountTable).values({
+    id: `google-acc-${createdUser.id}`,
+    accountId: `google-sub-${createdUser.id}`,
+    providerId: "google",
+    userId: createdUser.id,
+    createdAt: new Date(),
+    updatedAt: new Date()
+  });
+
+  const createdSession = await ctx.internalAdapter.createSession(createdUser.id);
+  const sig = createHmac("sha256", ctx.secret).update(createdSession.token).digest("base64");
+  const cookieName = ctx.authCookies.sessionToken.name;
+  const cookie = `${cookieName}=${encodeURIComponent(`${createdSession.token}.${sig}`)}`;
+
+  return {
+    cookie,
+    sessionToken: createdSession.token,
+    user: { id: createdUser.id, email: createdUser.email, name: createdUser.name }
+  };
 }
 
 describe("INKARIER Backend — Interview Preparation Platform Integration Suite", () => {
@@ -71,9 +99,9 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
   const userBEmail = `userb-${suffix}@example.com`;
   const adminEmail = `admin-${suffix}@example.com`;
 
-  let tokenA = "";
-  let tokenB = "";
-  let tokenAdmin = "";
+  let cookieA = "";
+  let cookieB = "";
+  let cookieAdmin = "";
   let targetId = "";
   let deferredSessionId = "";
   let aiSessionId = "";
@@ -81,8 +109,6 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
   let turn2Id = "";
   let turn3Id = "";
   let attempt1Id = "";
-  let unitId = "";
-  let lessonId = "";
 
   beforeAll(async () => {
     originalAiBaseUrl = process.env.AI_SERVICE_BASE_URL;
@@ -98,6 +124,10 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
   });
 
   afterAll(async () => {
+    await db
+      .delete(userTable)
+      .where(inArray(userTable.email, [userAEmail, userBEmail, adminEmail]))
+      .catch(() => {});
     if (originalAiBaseUrl !== undefined) process.env.AI_SERVICE_BASE_URL = originalAiBaseUrl;
     if (originalAiKey !== undefined) process.env.AI_SERVICE_API_KEY = originalAiKey;
     if (mockAiServer?.listening) {
@@ -115,49 +145,155 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     expect(ready.json.status).toBe("ready");
   });
 
-  it("handles authentication, profile, onboarding, consents, and truthful empty states", async () => {
+  it("enforces Google OAuth-only auth, cookie sessions, onboarding gate (T-03), consents, and truthful empty states", async () => {
+    // Guests get 401 on /me and all core APIs
     expect((await req("/api/v1/me")).status).toBe(401);
+    expect((await req("/api/v1/interview-targets")).status).toBe(401);
+    expect((await req("/api/v1/interview/sessions")).status).toBe(401);
+    expect((await req("/api/v1/learning/path")).status).toBe(401);
+    expect((await req("/api/v1/reports")).status).toBe(401);
+    expect((await req("/api/v1/progress")).status).toBe(401);
+    expect((await req("/api/v1/dashboard")).status).toBe(401);
 
-    const regA = await registerUser(userAEmail, "Azka Interviewee");
-    tokenA = regA.token;
+    // Non-sensitive public API info stays accessible
+    expect((await req("/api/v1")).status).toBe(200);
 
-    const regB = await registerUser(userBEmail, "User B Isolation");
-    tokenB = regB.token;
+    // T-04: Email/password signup & signin endpoints are disabled
+    const blockedSignUp = await req("/api/auth/sign-up/email", {
+      method: "POST",
+      body: { email: `blocked-${suffix}@example.com`, name: "Blocked", password: "Password123!" }
+    });
+    expect(blockedSignUp.status).toBeGreaterThanOrEqual(400);
+    expect(blockedSignUp.status).toBeLessThan(500);
 
-    const regAdmin = await registerUser(adminEmail, "Admin Content");
-    tokenAdmin = regAdmin.token;
-    await db.update(userTable).set({ role: "admin" }).where(eq(userTable.email, adminEmail));
+    const blockedSignIn = await req("/api/auth/sign-in/email", {
+      method: "POST",
+      body: { email: userAEmail, password: "Password123!" }
+    });
+    expect(blockedSignIn.status).toBeGreaterThanOrEqual(400);
+    expect(blockedSignIn.status).toBeLessThan(500);
 
-    const me = await req("/api/v1/me", { token: tokenA });
+    // OAuth callback without valid state must NOT create a session cookie
+    const invalidCallback = await req("/api/auth/callback/google?code=fake&state=invalid");
+    expect(invalidCallback.headers.get("set-cookie") ?? "").not.toContain("inkarier.session_token=");
+
+    const regA = await createCookieSessionUser(userAEmail, "Azka Interviewee");
+    cookieA = regA.cookie;
+
+    // T-04: Bearer token authentication is disabled for browser sessions
+    const bearerAttempt = await req("/api/v1/me", {
+      headers: { Authorization: `Bearer ${regA.sessionToken}` }
+    });
+    expect(bearerAttempt.status).toBe(401);
+
+    const regB = await createCookieSessionUser(userBEmail, "User B Isolation");
+    cookieB = regB.cookie;
+
+    const regAdmin = await createCookieSessionUser(adminEmail, "Admin Content", "admin");
+    cookieAdmin = regAdmin.cookie;
+
+    // Session revocation via Better Auth sign-out works for cookie sessions
+    const tempLogoutUser = await createCookieSessionUser(`logout-${suffix}@example.com`, "Temp Logout");
+    expect((await req("/api/v1/me", { cookie: tempLogoutUser.cookie })).status).toBe(200);
+    const signOutRes = await req("/api/auth/sign-out", {
+      method: "POST",
+      cookie: tempLogoutUser.cookie,
+      headers: { Origin: "http://localhost:5173" },
+      body: {}
+    });
+    expect(signOutRes.status).toBe(200);
+    expect((await req("/api/v1/me", { cookie: tempLogoutUser.cookie })).status).toBe(401);
+    await db.delete(userTable).where(eq(userTable.id, tempLogoutUser.user.id));
+
+    const me = await req("/api/v1/me", { cookie: cookieA });
     expect(me.status).toBe(200);
     const routing = (me.json.data as { routing: Record<string, unknown> }).routing;
+    expect(routing.onboarding_done).toBe(false);
     expect(routing.next_step).toBe("onboarding");
     expect(routing.riasec_done).toBeUndefined();
 
-    // Legacy career/RIASEC/roadmap routes must no longer be exposed on /api/v1
-    expect((await req("/api/v1/assessments/riasec", { token: tokenA })).status).toBe(404);
-    expect((await req("/api/v1/career-recommendations", { token: tokenA })).status).toBe(404);
-    expect((await req("/api/v1/roadmap", { token: tokenA })).status).toBe(404);
+    // T-03: Incomplete user MUST receive 403 ONBOARDING_REQUIRED on all core domain APIs
+    for (const guardedPath of [
+      "/api/v1/interview-targets",
+      "/api/v1/interview/sessions",
+      "/api/v1/learning/path",
+      "/api/v1/reports",
+      "/api/v1/progress",
+      "/api/v1/dashboard"
+    ]) {
+      const blocked = await req(guardedPath, { cookie: cookieA });
+      expect(blocked.status).toBe(403);
+      expect((blocked.json.error as { code: string }).code).toBe("ONBOARDING_REQUIRED");
+    }
 
-    // Empty state before any sessions or targets
-    const dashEmpty = await req("/api/v1/dashboard", { token: tokenA });
-    expect(dashEmpty.status).toBe(200);
-    expect((dashEmpty.json.data as { is_empty_state: boolean }).is_empty_state).toBe(true);
+    // T-03: Incomplete user MUST still be able to access bootstrap, onboarding, consent, settings & privacy endpoints
+    expect((await req("/api/v1/profile", { cookie: cookieA })).status).toBe(200);
+    expect((await req("/api/v1/onboarding", { cookie: cookieA })).status).toBe(200);
+    expect((await req("/api/v1/consents", { cookie: cookieA })).status).toBe(200);
+    expect((await req("/api/v1/settings", { cookie: cookieA })).status).toBe(200);
+    expect((await req("/api/v1/privacy", { cookie: cookieA })).status).toBe(200);
+    expect((await req("/api/v1/privacy/export", { cookie: cookieA })).status).toBe(200);
+
+    // Admin RBAC & T-09 Rubric Governance Approval Gate stay enforced independently of onboarding
+    expect((await req("/api/v1/admin/rubrics", { cookie: cookieA })).status).toBe(403);
+    expect((await req("/api/v1/admin/audit-logs", { cookie: cookieA })).status).toBe(403);
+
+    const rubricsRes = await req("/api/v1/admin/rubrics", { cookie: cookieAdmin });
+    expect(rubricsRes.status).toBe(200);
+    const starV1 = (
+      rubricsRes.json.data as {
+        rubrics: Array<{ version: string; status: string; scoringEnabled: boolean }>;
+      }
+    ).rubrics.find((r) => r.version === "star-v1-id");
+    expect(starV1).toBeTruthy();
+    expect(starV1?.status).toBe("pending_approval");
+    expect(starV1?.scoringEnabled).toBe(false);
+
+    // T-09: Enabling scoring on an unapproved rubric MUST be blocked (400 RUBRIC_APPROVAL_REQUIRED)
+    const prematureEnable = await req("/api/v1/admin/rubrics/star-v1-id", {
+      method: "PATCH",
+      cookie: cookieAdmin,
+      body: { scoring_enabled: true }
+    });
+    expect(prematureEnable.status).toBe(400);
+    expect((prematureEnable.json.error as { code: string }).code).toBe("RUBRIC_APPROVAL_REQUIRED");
+
+    // T-09: Approving without audit reason MUST be blocked (400 APPROVAL_REASON_REQUIRED)
+    const missingReasonApprove = await req("/api/v1/admin/rubrics/star-v1-id", {
+      method: "PATCH",
+      cookie: cookieAdmin,
+      body: { status: "approved" }
+    });
+    expect(missingReasonApprove.status).toBe(400);
+    expect((missingReasonApprove.json.error as { code: string }).code).toBe(
+      "APPROVAL_REASON_REQUIRED"
+    );
+
+    // T-03: Completing onboarding without required fields returns 400 ONBOARDING_INCOMPLETE
+    const incompleteOnboard = await req("/api/v1/onboarding", {
+      method: "PATCH",
+      cookie: cookieA,
+      body: { education_context: "S1 Teknik Informatika", complete: true }
+    });
+    expect(incompleteOnboard.status).toBe(400);
+    expect((incompleteOnboard.json.error as { code: string }).code).toBe("ONBOARDING_INCOMPLETE");
+
+    // Partial onboarding save succeeds without marking complete
+    const partialOnboard = await req("/api/v1/onboarding", {
+      method: "PATCH",
+      cookie: cookieA,
+      body: { user_category: "fresh_graduate", onboarding_step: "pengalaman" }
+    });
+    expect(partialOnboard.status).toBe(200);
     expect(
-      ((dashEmpty.json.data as { interview_stats: { total_sessions: number } }).interview_stats)
-        .total_sessions
-    ).toBe(0);
+      (partialOnboard.json.data as { routing: { onboarding_done: boolean } }).routing.onboarding_done
+    ).toBe(false);
 
-    const reportsEmpty = await req("/api/v1/reports", { token: tokenA });
-    expect(reportsEmpty.status).toBe(200);
-    expect((reportsEmpty.json.data as { total: number }).total).toBe(0);
-
-    // Complete onboarding without career_goals or RIASEC requirement
+    // Complete onboarding with required fields
     const onboard = await req("/api/v1/onboarding", {
       method: "PATCH",
-      token: tokenA,
+      cookie: cookieA,
       body: {
-        user_category: "fresh_graduate",
         experience_level: "beginner",
         education_context: "S1 Teknik Informatika",
         major: "Teknik Informatika",
@@ -167,27 +303,119 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
       }
     });
     expect(onboard.status).toBe(200);
+    const onboardData = onboard.json.data as {
+      profile: { onboarding_completed_at: string | null };
+      routing: { onboarding_done: boolean; next_step: string };
+    };
+    expect(onboardData.routing.onboarding_done).toBe(true);
+    expect(onboardData.routing.next_step).toBe("dashboard");
+    expect(onboardData.profile.onboarding_completed_at).toBeTruthy();
+
+    // T-03: Consent is NOT inferred from onboarding completion
+    const consentsAfterOnboard = await req("/api/v1/consents", { cookie: cookieA });
+    expect(consentsAfterOnboard.status).toBe(200);
+    expect((consentsAfterOnboard.json.data as { active: unknown[] }).active).toHaveLength(0);
+
+    // T-03: Normal profile edits do NOT clear onboarding_completed_at
+    const profileEdit = await req("/api/v1/profile", {
+      method: "PATCH",
+      cookie: cookieA,
+      body: { location: "Jakarta" }
+    });
+    expect(profileEdit.status).toBe(200);
     expect(
-      ((onboard.json.data as { routing: { next_step: string } }).routing).next_step
-    ).toBe("dashboard");
+      (profileEdit.json.data as { profile: { onboarding_completed_at: string | null } }).profile
+        .onboarding_completed_at
+    ).toBe(onboardData.profile.onboarding_completed_at);
+
+    // Complete onboarding for User B so User B can exercise isolation tests on core APIs
+    const onboardB = await req("/api/v1/onboarding", {
+      method: "PATCH",
+      cookie: cookieB,
+      body: { user_category: "job_seeker", experience_level: "intermediate", complete: true }
+    });
+    expect(onboardB.status).toBe(200);
+
+    // Legacy career/RIASEC/roadmap and static learning/question-bank routes must return 404
+    expect((await req("/api/v1/assessments/riasec", { cookie: cookieA })).status).toBe(404);
+    expect((await req("/api/v1/career-recommendations", { cookie: cookieA })).status).toBe(404);
+    expect((await req("/api/v1/roadmap", { cookie: cookieA })).status).toBe(404);
+    expect((await req("/api/v1/learning/units", { cookie: cookieA })).status).toBe(404);
+    expect((await req("/api/v1/learning-resources", { cookie: cookieA })).status).toBe(404);
+    expect((await req("/api/v1/learning/worlds/interview-basics", { cookie: cookieA })).status).toBe(404);
+    expect((await req("/api/v1/admin/questions", { cookie: cookieAdmin })).status).toBe(404);
+    expect((await req("/api/v1/admin/learning/units", { cookie: cookieAdmin })).status).toBe(404);
+
+    // New onboarded user has zero default career targets, zero dummy stats, and ineligible learning path
+    const targetsEmpty = await req("/api/v1/interview-targets", { cookie: cookieA });
+    expect(targetsEmpty.status).toBe(200);
+    expect((targetsEmpty.json.data as { total: number }).total).toBe(0);
+
+    const learningEmpty = await req("/api/v1/learning/path", { cookie: cookieA });
+    expect(learningEmpty.status).toBe(200);
+    const lpEmpty = learningEmpty.json.data as {
+      eligible: boolean;
+      path: unknown;
+      stats: { total_modules: number; passed_modules: number; total_attempts: number };
+    };
+    expect(lpEmpty.eligible).toBe(false);
+    expect(lpEmpty.path).toBeNull();
+    expect(lpEmpty.stats.total_modules).toBe(0);
+    expect(lpEmpty.stats.passed_modules).toBe(0);
+
+    const earlyLpGen = await req("/api/v1/learning/path/generate", {
+      method: "POST",
+      cookie: cookieA,
+      body: {}
+    });
+    expect(earlyLpGen.status).toBe(422);
+
+    // Empty state before any sessions or targets
+    const dashEmpty = await req("/api/v1/dashboard", { cookie: cookieA });
+    expect(dashEmpty.status).toBe(200);
+    const dashEmptyData = dashEmpty.json.data as {
+      is_empty_state: boolean;
+      interview_stats: { total_sessions: number };
+      learning_stats: { total_modules: number; has_active_path: boolean };
+      learning_continue: unknown;
+      recent_learning_activity: unknown[];
+    };
+    expect(dashEmptyData.is_empty_state).toBe(true);
+    expect(dashEmptyData.interview_stats.total_sessions).toBe(0);
+    expect(dashEmptyData.learning_stats.total_modules).toBe(0);
+    expect(dashEmptyData.learning_stats.has_active_path).toBe(false);
+    expect(dashEmptyData.learning_continue).toBeNull();
+    expect(dashEmptyData.recent_learning_activity).toHaveLength(0);
+
+    // Interview requires target context (rejects missing target_role & interview_target_id)
+    const noTargetSession = await req("/api/v1/interview/sessions", {
+      method: "POST",
+      cookie: cookieA,
+      body: { modality: "text", total_questions: 3 }
+    });
+    expect(noTargetSession.status).toBe(400);
+
+    const reportsEmpty = await req("/api/v1/reports", { cookie: cookieA });
+    expect(reportsEmpty.status).toBe(200);
+    expect((reportsEmpty.json.data as { total: number }).total).toBe(0);
 
     // Consents + invalid enum validation (must return 400, not 500)
     const grantMic = await req("/api/v1/consents", {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: { consent_type: "microphone", granted: true, policy_version: "v1" }
     });
     expect(grantMic.status).toBe(201);
 
     const invalidRevoke = await req("/api/v1/consents/not_a_consent_type/revoke", {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(invalidRevoke.status).toBe(400);
 
     const revokeMic = await req("/api/v1/consents/microphone/revoke", {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(revokeMic.status).toBe(200);
   });
@@ -195,7 +423,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
   it("supports dynamic user-defined interview targets (no career_catalog restriction)", async () => {
     const created = await req("/api/v1/interview-targets", {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         target_role: "Digital Marketing Specialist",
         company_name: "PT Nusantara Kreatif",
@@ -210,13 +438,13 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     expect(created.status).toBe(201);
     targetId = (created.json.data as { target: { id: string } }).target.id;
 
-    const listRes = await req("/api/v1/interview-targets", { token: tokenA });
+    const listRes = await req("/api/v1/interview-targets", { cookie: cookieA });
     expect(listRes.status).toBe(200);
     expect((listRes.json.data as { total: number }).total).toBe(1);
 
     const updated = await req(`/api/v1/interview-targets/${targetId}`, {
       method: "PATCH",
-      token: tokenA,
+      cookie: cookieA,
       body: { target_role: "Growth & Digital Marketing Specialist" }
     });
     expect(updated.status).toBe(200);
@@ -229,7 +457,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // 0. Static question_bank is no longer accepted for new user sessions
     const rejectedBank = await req("/api/v1/interview/sessions", {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         interview_target_id: targetId,
         modality: "text",
@@ -242,7 +470,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // 1. Create session does NOT generate batch questions even if deprecated question_source is sent
     const deferredRes = await req("/api/v1/interview/sessions", {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         interview_target_id: targetId,
         modality: "text",
@@ -272,22 +500,21 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Requesting next-question BEFORE starting must fail with 409 INVALID_SESSION_STATE
     const beforeStart = await req(`/api/v1/interview/sessions/${deferredSessionId}/next-question`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(beforeStart.status).toBe(409);
 
     // Active session check
-    const activeRes = await req("/api/v1/interview/sessions/active", { token: tokenA });
+    const activeRes = await req("/api/v1/interview/sessions/active", { cookie: cookieA });
     expect(activeRes.status).toBe(200);
     expect((activeRes.json.data as { session: { id: string } }).session.id).toBe(
       deferredSessionId
     );
 
-    // Start session does NOT generate batch questions (even if request_ai_questions: true is passed)
+    // Start session does NOT generate batch questions
     const started = await req(`/api/v1/interview/sessions/${deferredSessionId}/start`, {
       method: "POST",
-      token: tokenA,
-      body: { request_ai_questions: true }
+      cookie: cookieA
     });
     expect(started.status).toBe(200);
     const startedData = started.json.data as {
@@ -301,7 +528,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
 
     const addedTurn = await req(`/api/v1/interview/sessions/${deferredSessionId}/turns`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         question_text: "Ceritakan kampanye digital yang pernah kamu jalankan.",
         is_follow_up: false
@@ -311,7 +538,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
 
     const cancelled = await req(`/api/v1/interview/sessions/${deferredSessionId}/cancel`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(cancelled.status).toBe(200);
     expect((cancelled.json.data as { status: string }).status).toBe("cancelled");
@@ -319,16 +546,17 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Cancelled session cannot request next question
     const nextAfterCancel = await req(
       `/api/v1/interview/sessions/${deferredSessionId}/next-question`,
-      { method: "POST", token: tokenA }
+      { method: "POST", cookie: cookieA }
     );
     expect(nextAfterCancel.status).toBe(409);
 
-    // 2. Adaptive AI session (3 max questions including follow-up)
+    // 2. Adaptive AI session linked to Target 1 (3 max questions including follow-up)
     const aiSessRes = await req("/api/v1/interview/sessions", {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": `sess-ai-${suffix}` },
       body: {
+        interview_target_id: targetId,
         target_role: "Backend Engineer",
         company_name: "Tech Corp",
         experience_level: "intermediate",
@@ -351,7 +579,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Start adaptive session (still 0 turns)
     const startAi = await req(`/api/v1/interview/sessions/${aiSessionId}/start`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(startAi.status).toBe(200);
     expect((startAi.json.data as { turns: unknown[] }).turns).toHaveLength(0);
@@ -360,7 +588,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     const nqKey1 = `nq-1-${suffix}`;
     const nq1 = await req(`/api/v1/interview/sessions/${aiSessionId}/next-question`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": nqKey1 }
     });
     expect(nq1.status).toBe(201);
@@ -383,7 +611,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Retry with same Idempotency-Key replays exact same turn without creating duplicate
     const nq1Replay = await req(`/api/v1/interview/sessions/${aiSessionId}/next-question`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": nqKey1 }
     });
     expect(nq1Replay.status).toBe(200);
@@ -397,7 +625,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Requesting next question BEFORE turn 1 is evaluated must fail with 409
     const nqBeforeEval = await req(`/api/v1/interview/sessions/${aiSessionId}/next-question`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": `nq-premature-${suffix}` }
     });
     expect(nqBeforeEval.status).toBe(409);
@@ -408,13 +636,13 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
       (
         await req(`/api/v1/interview/sessions/${aiSessionId}/pause`, {
           method: "POST",
-          token: tokenA
+          cookie: cookieA
         })
       ).status
     ).toBe(200);
     const resumed = await req(`/api/v1/interview/sessions/${aiSessionId}/resume`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(resumed.status).toBe(200);
     expect((resumed.json.data as { auto_open_mic: boolean }).auto_open_mic).toBe(false);
@@ -422,7 +650,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Turn 1: create attempt, edit transcript, submit with Idempotency-Key
     const att1 = await req(`/api/v1/interview/sessions/${aiSessionId}/turns/${turn1Id}/attempts`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         transcript_text: "Draft awal.",
         transcript_source: "voice",
@@ -440,7 +668,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
 
     const editRes = await req(`/api/v1/interview/attempts/${attempt1Id}/transcript`, {
       method: "PATCH",
-      token: tokenA,
+      cookie: cookieA,
       body: { transcript_text: editedText }
     });
     expect(editRes.status).toBe(200);
@@ -449,7 +677,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     const idemKey = `eval-1-${suffix}`;
     const eval1 = await req(`/api/v1/interview/attempts/${attempt1Id}/submit`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": idemKey }
     });
     expect(eval1.status).toBe(201);
@@ -465,7 +693,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Duplicate submit with same key -> replay
     const replay = await req(`/api/v1/interview/attempts/${attempt1Id}/submit`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": idemKey }
     });
     expect(replay.status).toBe(200);
@@ -474,7 +702,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Turn 2 via next-question (AI returns a follow-up referencing turn1Id)
     const nq2 = await req(`/api/v1/interview/sessions/${aiSessionId}/next-question`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": `nq-2-${suffix}` }
     });
     expect(nq2.status).toBe(201);
@@ -493,7 +721,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Turn 2: Fake quote rejected; no score fabricated
     const att2 = await req(`/api/v1/interview/sessions/${aiSessionId}/turns/${turn2Id}/attempts`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         transcript_text:
           "[[MOCK_FAKE_QUOTE]] Saya membantu tim menyelesaikan proyek tepat waktu.",
@@ -503,7 +731,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     const att2Id = (att2.json.data as { id: string }).id;
     const eval2 = await req(`/api/v1/interview/attempts/${att2Id}/submit`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": `eval-2-${suffix}` }
     });
     expect(eval2.status).toBe(201);
@@ -519,7 +747,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Turn 3 via next-question (reaches total_questions = 3 including follow-up)
     const nq3 = await req(`/api/v1/interview/sessions/${aiSessionId}/next-question`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": `nq-3-${suffix}` }
     });
     expect(nq3.status).toBe(201);
@@ -536,7 +764,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // Attempting next-question beyond max_questions returns completed: true (no 4th turn created)
     const nqOverflow = await req(`/api/v1/interview/sessions/${aiSessionId}/next-question`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": `nq-overflow-${suffix}` }
     });
     expect(nqOverflow.status).toBe(200);
@@ -551,10 +779,10 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     expect(overflowData.turn).toBeNull();
     expect(overflowData.question_count).toBe(3);
 
-    // Turn 3: Invalid AI response -> 502 AND turn status restored to "pending" (not stuck in "evaluating")
+    // Turn 3: Invalid AI response -> 502 AND turn status restored to "pending" AND user transcript preserved
     const att3 = await req(`/api/v1/interview/sessions/${aiSessionId}/turns/${turn3Id}/attempts`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         transcript_text:
           "[[MOCK_INVALID_RESPONSE]] Jawaban ini menguji pemulihan status turn saat AI gagal.",
@@ -564,48 +792,130 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     const att3Id = (att3.json.data as { id: string }).id;
     const failedEval = await req(`/api/v1/interview/attempts/${att3Id}/submit`, {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       headers: { "Idempotency-Key": `eval-3-fail-${suffix}` }
     });
     expect(failedEval.status).toBe(502);
 
-    const sessionCheck = await req(`/api/v1/interview/sessions/${aiSessionId}`, { token: tokenA });
+    const sessionCheck = await req(`/api/v1/interview/sessions/${aiSessionId}`, { cookie: cookieA });
     const turn3State = (
-      sessionCheck.json.data as { turns: Array<{ id: string; status: string }> }
+      sessionCheck.json.data as {
+        turns: Array<{
+          id: string;
+          status: string;
+          attempts: Array<{ id: string; transcript_text: string }>;
+        }>;
+      }
     ).turns.find((t) => t.id === turn3Id);
     expect(turn3State?.status).toBe("pending");
+    expect(turn3State?.attempts[0]?.transcript_text).toContain("pemulihan status turn");
 
-    // Complete session + request AI session report
+    // Edit Turn 3 transcript to a valid STAR answer and submit -> gives 2nd SUFFICIENT evaluation
+    const editAtt3 = await req(`/api/v1/interview/attempts/${att3Id}/transcript`, {
+      method: "PATCH",
+      cookie: cookieA,
+      body: {
+        transcript_text:
+          "Saat tim menghadapi penurunan performa query laporan harian, saya bertugas menganalisis bottleneck database. " +
+          "Saya menjalankan EXPLAIN ANALYZE, menambahkan partial index, dan memindahkan agregasi ke materialized view. " +
+          "Hasilnya waktu muat laporan turun dari 12 detik menjadi 400 milidetik tanpa outage."
+      }
+    });
+    expect(editAtt3.status).toBe(200);
+
+    const eval3Ok = await req(`/api/v1/interview/attempts/${att3Id}/submit`, {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": `eval-3-ok-${suffix}` }
+    });
+    expect(eval3Ok.status).toBe(201);
+    expect(
+      (eval3Ok.json.data as { evaluation: { status: string } }).evaluation.status
+    ).toBe("SUFFICIENT");
+
+    // T-05: Same Idempotency-Key with different transcript/attempt state triggers 409 IDEMPOTENCY_CONFLICT
+    const evalConflict = await req(`/api/v1/interview/attempts/${attempt1Id}/submit`, {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": `eval-3-ok-${suffix}` }
+    });
+    expect(evalConflict.status).toBe(409);
+    expect((evalConflict.json.error as { code: string }).code).toBe("IDEMPOTENCY_CONFLICT");
+
+    // T-06: Before completing the session, Learning Path MUST still be ineligible (completed_sessions = 0)
+    const lpBeforeComplete = await req("/api/v1/learning/path", { cookie: cookieA });
+    expect(lpBeforeComplete.status).toBe(200);
+    expect((lpBeforeComplete.json.data as { status: string; eligible: boolean }).status).toBe(
+      "needs_interview_data"
+    );
+    expect((lpBeforeComplete.json.data as { eligible: boolean }).eligible).toBe(false);
+
+    // T-05: Complete session + verify idempotent replay on finalization
+    const completeKey = `complete-ai-${suffix}`;
     const completed = await req(`/api/v1/interview/sessions/${aiSessionId}/complete`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA,
+      headers: { "Idempotency-Key": completeKey }
     });
     expect(completed.status).toBe(200);
     expect((completed.json.data as { session: { status: string } }).session.status).toBe(
       "completed"
     );
 
+    const completedReplay = await req(`/api/v1/interview/sessions/${aiSessionId}/complete`, {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": completeKey }
+    });
+    expect(completedReplay.status).toBe(200);
+    expect(
+      (completedReplay.json.data as { already_completed: boolean }).already_completed
+    ).toBe(true);
+
     // Completed session cannot request next question
     const nextAfterComplete = await req(
       `/api/v1/interview/sessions/${aiSessionId}/next-question`,
-      { method: "POST", token: tokenA }
+      { method: "POST", cookie: cookieA }
     );
     expect(nextAfterComplete.status).toBe(409);
 
+    // T-05: Request AI session report + verify idempotent replay & conflict protection
+    const reportKey = `report-ai-${suffix}`;
     const genReport = await req(`/api/v1/interview/sessions/${aiSessionId}/evaluate`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA,
+      headers: { "Idempotency-Key": reportKey }
     });
     expect(genReport.status).toBe(200);
-    expect((genReport.json.data as { status: string; overall_score: number }).overall_score).toBe(
-      82.5
+    const firstReportId = (genReport.json.data as { report_id: string; overall_score: number })
+      .report_id;
+    expect((genReport.json.data as { overall_score: number }).overall_score).toBe(82.5);
+
+    const genReportReplay = await req(`/api/v1/interview/sessions/${aiSessionId}/evaluate`, {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": reportKey }
+    });
+    expect(genReportReplay.status).toBe(200);
+    expect((genReportReplay.json.data as { report_id: string }).report_id).toBe(firstReportId);
+    expect((genReportReplay.json.data as { idempotent_replay: boolean }).idempotent_replay).toBe(
+      true
     );
 
-    const reportsList = await req("/api/v1/reports", { token: tokenA });
-    expect(reportsList.status).toBe(200);
-    expect((reportsList.json.data as { total: number }).total).toBe(2);
+    const genReportConflict = await req(`/api/v1/interview/sessions/${aiSessionId}/evaluate`, {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": reportKey },
+      body: { request_ai_report: false }
+    });
+    expect(genReportConflict.status).toBe(409);
+    expect((genReportConflict.json.error as { code: string }).code).toBe("IDEMPOTENCY_CONFLICT");
 
-    const reportDetail = await req(`/api/v1/reports/${aiSessionId}`, { token: tokenA });
+    const reportsList = await req("/api/v1/reports", { cookie: cookieA });
+    expect(reportsList.status).toBe(200);
+    expect((reportsList.json.data as { total: number }).total).toBe(1);
+
+    const reportDetail = await req(`/api/v1/reports/${aiSessionId}`, { cookie: cookieA });
     expect(reportDetail.status).toBe(200);
     expect(
       (reportDetail.json.data as { summary: { overall_score: number } }).summary.overall_score
@@ -621,7 +931,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     // 3. Concurrency protection: two simultaneous next-question requests never create duplicate turns
     const concSess = await req("/api/v1/interview/sessions", {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         target_role: "QA Engineer",
         additional_context: "[[MOCK_NEXT_Q_SLOW]]",
@@ -636,12 +946,12 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     const [c1, c2] = await Promise.all([
       req(`/api/v1/interview/sessions/${concSessId}/next-question`, {
         method: "POST",
-        token: tokenA,
+        cookie: cookieA,
         headers: { "Idempotency-Key": `conc-1-${suffix}` }
       }),
       req(`/api/v1/interview/sessions/${concSessId}/next-question`, {
         method: "POST",
-        token: tokenA,
+        cookie: cookieA,
         headers: { "Idempotency-Key": `conc-2-${suffix}` }
       })
     ]);
@@ -649,14 +959,83 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     expect(concStatuses).toEqual([201, 409]);
 
     const concHistory = await req(`/api/v1/interview/sessions/${concSessId}/turns`, {
-      token: tokenA
+      cookie: cookieA
     });
     expect((concHistory.json.data as { turns: unknown[] }).turns).toHaveLength(1);
+
+    // T-13: Provisional realtime assessment proxy (ownership, provisional redaction, failure isolation, finalize race)
+    const concTurnId = (
+      concHistory.json.data as { turns: Array<{ id: string }> }
+    ).turns[0]!.id;
+
+    const rtOk = await req(
+      `/api/v1/interview/sessions/${concSessId}/turns/${concTurnId}/realtime-assessment`,
+      {
+        method: "POST",
+        cookie: cookieA,
+        body: {
+          transcript:
+            "Saat proyek kampus mengalami lonjakan trafik, saya merancang ulang indeks database agar respons API cepat.",
+          sequence_number: 1
+        }
+      }
+    );
+    expect(rtOk.status).toBe(200);
+    const rtData = rtOk.json.data as Record<string, unknown>;
+    expect(rtData.provisional).toBe(true);
+    expect(rtData.official_score_authority).toBe(false);
+    // Official numeric scores must NEVER be exposed in provisional realtime cue
+    expect(rtData.overall_score).toBeUndefined();
+    expect(rtData.rubric_score_0_to_4).toBeUndefined();
+    expect(rtData.dimension_scores).toBeUndefined();
+
+    // Realtime AI failure returns 503 retryable without altering session or losing data
+    const rtFail = await req(
+      `/api/v1/interview/sessions/${concSessId}/turns/${concTurnId}/realtime-assessment`,
+      {
+        method: "POST",
+        cookie: cookieA,
+        body: {
+          transcript: "[[MOCK_RT_FAIL]] jawaban uji gagal sementara saat mengetik.",
+          sequence_number: 2
+        }
+      }
+    );
+    expect(rtFail.status).toBe(503);
+
+    // Cross-user IDOR rejected with 404
+    const rtOther = await req(
+      `/api/v1/interview/sessions/${concSessId}/turns/${concTurnId}/realtime-assessment`,
+      {
+        method: "POST",
+        cookie: cookieB,
+        body: {
+          transcript: "Mencoba akses sesi milik user lain secara tidak sah.",
+          sequence_number: 1
+        }
+      }
+    );
+    expect(rtOther.status).toBe(404);
+
+    // Finalized session race -> rejected with 409 SESSION_NOT_ACTIVE (cannot overwrite completed session)
+    const rtFinalized = await req(
+      `/api/v1/interview/sessions/${aiSessionId}/turns/${turn1Id}/realtime-assessment`,
+      {
+        method: "POST",
+        cookie: cookieA,
+        body: {
+          transcript: "Late partial event after finalization.",
+          sequence_number: 9
+        }
+      }
+    );
+    expect(rtFinalized.status).toBe(409);
+    expect((rtFinalized.json.error as { code: string }).code).toBe("SESSION_NOT_ACTIVE");
 
     // 4. AI service unavailable never creates a static fallback question
     const failSess = await req("/api/v1/interview/sessions", {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         target_role: "Product Manager",
         additional_context: "[[MOCK_NEXT_Q_UNREACHABLE]]",
@@ -668,16 +1047,16 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     const failSessId = (failSess.json.data as { session: { id: string } }).session.id;
     const failNq = await req(`/api/v1/interview/sessions/${failSessId}/next-question`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(failNq.status).toBe(503);
-    const failTurns = await req(`/api/v1/interview/sessions/${failSessId}/turns`, { token: tokenA });
+    const failTurns = await req(`/api/v1/interview/sessions/${failSessId}/turns`, { cookie: cookieA });
     expect((failTurns.json.data as { turns: unknown[] }).turns).toHaveLength(0);
 
     // 5. Invalid parent_turn_id from AI is rejected with 502 and nothing is stored
     const badParentSess = await req("/api/v1/interview/sessions", {
       method: "POST",
-      token: tokenA,
+      cookie: cookieA,
       body: {
         target_role: "Data Analyst",
         additional_context: "[[MOCK_NEXT_Q_BAD_PARENT]]",
@@ -689,12 +1068,12 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
     const badParentSessId = (badParentSess.json.data as { session: { id: string } }).session.id;
     const badParentNq = await req(`/api/v1/interview/sessions/${badParentSessId}/next-question`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(badParentNq.status).toBe(502);
 
     // 6. Legacy batch session recovery remains intact
-    const meA = await req("/api/v1/me", { token: tokenA });
+    const meA = await req("/api/v1/me", { cookie: cookieA });
     const userAId = (meA.json.data as { id: string }).id;
     const [legacySession] = await db
       .insert(interviewSessions)
@@ -726,7 +1105,7 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
       }
     ]);
     const legacyDetail = await req(`/api/v1/interview/sessions/${legacySession!.id}`, {
-      token: tokenA
+      cookie: cookieA
     });
     expect(legacyDetail.status).toBe(200);
     const legacyData = legacyDetail.json.data as {
@@ -738,586 +1117,517 @@ describe("INKARIER Backend — Interview Preparation Platform Integration Suite"
 
     const legacyStart = await req(`/api/v1/interview/sessions/${legacySession!.id}/start`, {
       method: "POST",
-      token: tokenA
+      cookie: cookieA
     });
     expect(legacyStart.status).toBe(200);
     expect((legacyStart.json.data as { turns: unknown[] }).turns).toHaveLength(2);
 
     // Clean up extra test sessions so subsequent assertions keep exact counts
     for (const sid of [concSessId, failSessId, badParentSessId, legacySession!.id]) {
-      await req(`/api/v1/interview/sessions/${sid}`, { method: "DELETE", token: tokenA });
+      await req(`/api/v1/interview/sessions/${sid}`, { method: "DELETE", cookie: cookieA });
     }
   });
 
-  it("keeps legacy learning unit endpoints compatible", async () => {
-    const createUnit = await req("/api/v1/admin/learning/units", {
-      method: "POST",
-      token: tokenAdmin,
-      body: {
-        slug: `star-method-${suffix}`,
-        title: "Menguasai Metode STAR",
-        description: "Panduan praktis menjawab pertanyaan perilaku.",
-        category: "star_method",
-        level: "all",
-        locale: "id-ID",
-        order_index: 1,
-        estimated_minutes: 15
-      }
-    });
-    expect(createUnit.status).toBe(201);
-    unitId = (createUnit.json.data as { unit: { id: string } }).unit.id;
-
-    const createLesson = await req(`/api/v1/admin/learning/units/${unitId}/lessons`, {
-      method: "POST",
-      token: tokenAdmin,
-      body: {
-        slug: `lesson-star-1-${suffix}`,
-        title: "Struktur Situation, Task, Action, Result",
-        summary: "Membedakan Action dan Result secara konkret.",
-        content_markdown: "# Metode STAR\nJelaskan situasi, tugas, aksi spesifik, dan hasil.",
-        order_index: 1,
-        estimated_minutes: 10
-      }
-    });
-    expect(createLesson.status).toBe(201);
-    lessonId = (createLesson.json.data as { lesson: { id: string } }).lesson.id;
-
-    const listUnits = await req("/api/v1/learning/units", { token: tokenA });
-    expect(listUnits.status).toBe(200);
-    expect((listUnits.json.data as { units: unknown[] }).units.length).toBeGreaterThanOrEqual(1);
-
-    const completeLesson = await req(`/api/v1/learning/lessons/${lessonId}/progress`, {
-      method: "PATCH",
-      token: tokenA,
-      body: { is_completed: true, progress_percent: 100 }
-    });
-    expect(completeLesson.status).toBe(200);
-    expect((completeLesson.json.data as { is_completed: boolean }).is_completed).toBe(true);
-
-    const legacyLesson = await req(`/api/v1/learning/lessons/${lessonId}`, { token: tokenA });
-    expect(legacyLesson.status).toBe(200);
-    expect((legacyLesson.json.data as { user_progress: { is_completed: boolean } }).user_progress.is_completed).toBe(
-      true
-    );
-  });
-
-  it("delivers the versioned learning path with grading, retries, locking, resume, and progress", async () => {
+  it("generates AI Personalized Learning Path from evaluated interview evidence and grades module tests", async () => {
     type Json = Record<string, any>;
-    const firstLesson = LEARNING_LESSONS[0]!;
-    const secondLesson = LEARNING_LESSONS[1]!;
-    const lastLesson = LEARNING_LESSONS[LEARNING_LESSONS.length - 1]!;
-    const correctResponse = (activity: Activity): Json => {
-      switch (activity.type) {
-        case "choose_best":
-          return { option_id: activity.correctOptionId };
-        case "spot_mistake":
-          return { option_ids: [...activity.correctOptionIds] };
-        case "build_answer":
-          return { order: [...activity.correctOrder] };
-        case "compare_answers":
-          return { option_id: activity.betterOptionId };
-        case "what_would_you_say":
-        case "scenario_challenge": {
-          const best = [...activity.options].sort((a, b) => b.score - a.score)[0]!;
-          return { option_id: best.id };
-        }
-        case "independent_practice":
-          return { text: "Latihan mandiri saya tulis lengkap. ".repeat(8) };
-        case "reflection": {
-          const answers: Record<string, string> = {};
-          for (const question of activity.questions) {
-            answers[question.key] = "Refleksi saya tulis dengan jujur dan cukup panjang. ".repeat(3);
-          }
-          return { answers };
-        }
-      }
-    };
 
-    // 1. Initial path is honest: world 1 lesson 1 unlocked, everything else locked.
-    const pathRes = await req("/api/v1/learning/path", { token: tokenA });
-    expect(pathRes.status).toBe(200);
-    const pathData = pathRes.json.data as Json;
-    expect(pathData.summary.total_worlds).toBe(10);
-    expect(pathData.summary.total_lessons).toBe(LEARNING_LESSONS.length);
-    expect(pathData.summary.total_activities).toBeGreaterThanOrEqual(135);
-    expect(pathData.summary.completed_lessons).toBe(0);
-    expect(pathData.summary.progress_percent).toBe(0);
-    expect(pathData.summary.next_lesson_key).toBe(firstLesson.key);
-    expect(pathData.worlds).toHaveLength(10);
-    expect(pathData.worlds[0].status).toBe("available");
-    expect(pathData.worlds[0].lessons[0].unlocked).toBe(true);
-    expect(pathData.worlds[0].lessons[0].status).toBe("available");
-    expect(pathData.worlds[0].lessons[1].unlocked).toBe(false);
-    expect(pathData.worlds[0].lessons[1].status).toBe("locked");
-    expect(pathData.worlds[1].status).toBe("locked");
-    expect(pathData.continue.mode).toBe("start");
-    expect(pathData.continue.lesson_key).toBe(firstLesson.key);
+    // User A now has >= 2 AI-evaluated turns, so learning path is eligible but not yet generated
+    const beforeGen = await req("/api/v1/learning/path", { cookie: cookieA });
+    expect(beforeGen.status).toBe(200);
+    const beforeData = beforeGen.json.data as Json;
+    expect(beforeData.eligible).toBe(true);
+    expect(beforeData.path).toBeNull();
 
-    // 2. Locked lesson detail and run start are rejected by the BE.
-    const lockedDetail = await req(`/api/v1/learning/lessons/${secondLesson.key}`, {
-      token: tokenA
-    });
-    expect(lockedDetail.status).toBe(409);
-    expect((lockedDetail.json.error as Json).code).toBe("LESSON_LOCKED");
-    expect((lockedDetail.json.error as Json).details.required_lesson_key).toBe(firstLesson.key);
-    const lockedStart = await req(`/api/v1/learning/lessons/${secondLesson.key}/runs`, {
-      method: "POST",
-      token: tokenA
-    });
-    expect(lockedStart.status).toBe(409);
-    expect((lockedStart.json.error as Json).code).toBe("LESSON_LOCKED");
-
-    // 3. Lesson content is sanitized before submission.
-    const lessonRes = await req(`/api/v1/learning/lessons/${firstLesson.key}`, {
-      token: tokenA
-    });
-    expect(lessonRes.status).toBe(200);
-    const lessonData = lessonRes.json.data as Json;
-    expect(lessonData.lesson.key).toBe(firstLesson.key);
-    expect(lessonData.lesson.activities).toHaveLength(firstLesson.activities.length);
-    expect(lessonData.lesson.activities[0].options[0].feedback).toBeUndefined();
-    expect(lessonData.lesson.activities[0].correctOptionId).toBeUndefined();
-    expect(lessonData.lesson.activities[0].explanation).toBeUndefined();
-    const lessonRaw = JSON.stringify(lessonData);
-    for (const forbidden of [
-      "correctOptionId",
-      "correctOptionIds",
-      "correctOrder",
-      "betterOptionId",
-      "modelAnswer",
-      "\"feedback\""
-    ]) {
-      expect(lessonRaw).not.toContain(forbidden);
-    }
-
-    // 4. Starting a run creates it; starting again resumes the same in-progress run.
-    const startRes = await req(`/api/v1/learning/lessons/${firstLesson.key}/runs`, {
-      method: "POST",
-      token: tokenA
-    });
-    expect(startRes.status).toBe(201);
-    const started = startRes.json.data as Json;
-    expect(started.resumed).toBe(false);
-    const runId = started.run.id as string;
-    expect(started.run.status).toBe("in_progress");
-    expect(started.run.run_number).toBe(1);
-
-    const resumeRes = await req(`/api/v1/learning/lessons/${firstLesson.key}/runs`, {
-      method: "POST",
-      token: tokenA
-    });
-    expect(resumeRes.status).toBe(200);
-    expect((resumeRes.json.data as Json).resumed).toBe(true);
-    expect((resumeRes.json.data as Json).run.id).toBe(runId);
-
-    // 5. Cross-account isolation: user B cannot read or submit to user A's run.
-    expect((await req(`/api/v1/learning/runs/${runId}`, { token: tokenB })).status).toBe(404);
+    // User B (no evaluated interview) remains ineligible
+    const userBPath = await req("/api/v1/learning/path", { cookie: cookieB });
+    expect(userBPath.status).toBe(200);
+    expect((userBPath.json.data as Json).eligible).toBe(false);
+    expect((userBPath.json.data as Json).path).toBeNull();
     expect(
-      (
-        await req(`/api/v1/learning/runs/${runId}/activities/${firstLesson.activities[0]!.key}/submit`, {
-          method: "POST",
-          token: tokenB,
-          body: { response: correctResponse(firstLesson.activities[0]!) }
-        })
-      ).status
-    ).toBe(404);
-    expect(
-      (await req(`/api/v1/learning/runs/${runId}/result`, { token: tokenB })).status
-    ).toBe(404);
-    const pathB = await req("/api/v1/learning/path", { token: tokenB });
-    expect((pathB.json.data as Json).summary.completed_lessons).toBe(0);
+      (await req("/api/v1/learning/path/generate", { method: "POST", cookie: cookieB, body: {} }))
+        .status
+    ).toBe(422);
 
-    // 6. Wrong answer gets specific feedback after submit; retrying keeps attempt history.
-    const activity1 = firstLesson.activities[0]!;
-    expect(activity1.type).toBe("choose_best");
-    const wrongOptionId =
-      activity1.type === "choose_best"
-        ? activity1.options.find((option) => option.id !== activity1.correctOptionId)!.id
-        : "";
-    const wrongSubmit = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity1.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        body: { response: { option_id: wrongOptionId } }
-      }
-    );
-    expect(wrongSubmit.status).toBe(201);
-    const wrongData = wrongSubmit.json.data as Json;
-    expect(wrongData.attempt.score).toBe(0);
-    expect(wrongData.attempt.is_correct).toBe(false);
-    expect(wrongData.attempt.attempt_number).toBe(1);
-    expect(wrongData.attempt.result.correct_option_id).toBe(
-      activity1.type === "choose_best" ? activity1.correctOptionId : ""
-    );
-    expect(typeof wrongData.attempt.result.options[0].feedback).toBe("string");
-    expect(wrongData.progress.completed_activities).toBe(1);
-    expect(wrongData.progress.ready_to_complete).toBe(false);
-
-    const invalidSubmit = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity1.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        body: { response: { option_id: "opsi-tidak-ada" } }
-      }
-    );
-    expect(invalidSubmit.status).toBe(400);
-
-    const retrySubmit = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity1.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        body: { response: correctResponse(activity1) }
-      }
-    );
-    expect(retrySubmit.status).toBe(201);
-    const retryData = retrySubmit.json.data as Json;
-    expect(retryData.attempt.attempt_number).toBe(2);
-    expect(retryData.attempt.score).toBe(100);
-    expect(retryData.attempt.is_correct).toBe(true);
-    expect(retryData.progress.completed_activities).toBe(1);
-
-    // 7. Idempotency-Key replays the same attempt without duplicating attempts.
-    const activity2 = firstLesson.activities[1]!;
-    const idemKey = `learning-test-${suffix}-a2`;
-    const firstA2 = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity2.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        headers: { "Idempotency-Key": idemKey },
-        body: { response: correctResponse(activity2) }
-      }
-    );
-    expect(firstA2.status).toBe(201);
-    const firstA2Data = firstA2.json.data as Json;
-    expect(firstA2Data.attempt.score).toBe(100);
-    expect(firstA2Data.attempt.attempt_number).toBe(1);
-    const replayA2 = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity2.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        headers: { "Idempotency-Key": idemKey },
-        body: { response: correctResponse(activity2) }
-      }
-    );
-    expect(replayA2.status).toBe(200);
-    const replayData = replayA2.json.data as Json;
-    expect(replayData.replay).toBe(true);
-    expect(replayData.attempt.id).toBe(firstA2Data.attempt.id);
-    expect(replayData.attempt.attempt_number).toBe(1);
-
-    // Mismatched header/body idempotency key is rejected.
-    const mismatchKey = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity2.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        headers: { "Idempotency-Key": `${idemKey}-other` },
-        body: { response: correctResponse(activity2), idempotency_key: `${idemKey}-body` }
-      }
-    );
-    expect(mismatchKey.status).toBe(400);
-
-    // 8. Completing before all activities is rejected.
-    const earlyComplete = await req(`/api/v1/learning/runs/${runId}/complete`, {
+    // Generate personalized path for User A via AI
+    const lpGenKey = `lp-gen-${suffix}`;
+    const genRes = await req("/api/v1/learning/path/generate", {
       method: "POST",
-      token: tokenA
+      cookie: cookieA,
+      headers: { "Idempotency-Key": lpGenKey },
+      body: { max_modules: 2, questions_per_module: 2 }
     });
-    expect(earlyComplete.status).toBe(409);
-    expect((earlyComplete.json.error as Json).code).toBe("ACTIVITIES_INCOMPLETE");
+    expect(genRes.status).toBe(201);
+    const genData = genRes.json.data as Json;
+    expect(genData.path.source).toBe("llm_validated");
+    expect(genData.path.evidence_summary.actual_evaluated_answers).toBe(2);
+    expect(genData.path.modules.length).toBeGreaterThanOrEqual(1);
+    const firstPathId = genData.path.id as string;
+    const originalPathTargetRole = genData.path.target_role as string;
 
-    // 9. Subjective reflection is stored without fake score or AI grading claim.
-    const activity3 = firstLesson.activities[2]!;
-    const shortReflection = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity3.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        body: { response: { answers: {} } }
-      }
-    );
-    expect(shortReflection.status).toBe(400);
-    const reflectionSubmit = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity3.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        body: { response: correctResponse(activity3) }
-      }
-    );
-    expect(reflectionSubmit.status).toBe(201);
-    const reflectionData = reflectionSubmit.json.data as Json;
-    expect(reflectionData.attempt.score).toBeNull();
-    expect(reflectionData.attempt.is_correct).toBeNull();
-    expect(reflectionData.attempt.result.scored).toBe(false);
-    expect(reflectionData.attempt.result.grading).toBe("not_scored");
-    expect(reflectionData.progress.ready_to_complete).toBe(true);
-    expect(reflectionData.score.scored_activities).toBe(2);
-    expect(reflectionData.score.unscored_activities).toBe(1);
+    // Answer keys, private expected_elements, and tokens must NEVER leak to client
+    const rawJson = JSON.stringify(genData);
+    expect(rawJson).not.toContain("correct_option_id");
+    expect(rawJson).not.toContain("answer_key_token");
+    expect(rawJson).not.toContain("expected_elements");
 
-    // 10. Run detail reflects state; completing is idempotent.
-    const runDetail = await req(`/api/v1/learning/runs/${runId}`, { token: tokenA });
-    expect(runDetail.status).toBe(200);
-    const runDetailData = runDetail.json.data as Json;
-    const stateA1 = runDetailData.activity_states.find(
-      (state: Json) => state.activity_key === activity1.key
-    );
-    expect(stateA1.attempt_count).toBe(2);
-    expect(stateA1.latest_attempt.score).toBe(100);
-    const stateA2 = runDetailData.activity_states.find(
-      (state: Json) => state.activity_key === activity2.key
-    );
-    expect(stateA2.attempt_count).toBe(1);
-
-    const completeRes = await req(`/api/v1/learning/runs/${runId}/complete`, {
+    // T-05: Learning path generation idempotency (explicit key replay, conflict, and refresh replay without key)
+    const genReplayKey = await req("/api/v1/learning/path/generate", {
       method: "POST",
-      token: tokenA
+      cookie: cookieA,
+      headers: { "Idempotency-Key": lpGenKey },
+      body: { max_modules: 2, questions_per_module: 2 }
     });
-    expect(completeRes.status).toBe(200);
-    const completeData = completeRes.json.data as Json;
-    expect(completeData.already_completed).toBe(false);
-    expect(completeData.run.status).toBe("completed");
-    expect(typeof completeData.run.completed_at).toBe("string");
-    expect(completeData.result.score.earned).toBe(200);
-    expect(completeData.result.score.max).toBe(200);
-    expect(completeData.result.score.percent).toBe(100);
-    expect(completeData.result.next_lesson_key).toBe(secondLesson.key);
-    expect(completeData.result.activity_summary.total).toBe(firstLesson.activities.length);
+    expect(genReplayKey.status).toBe(200);
+    expect((genReplayKey.json.data as Json).idempotent_replay).toBe(true);
+    expect((genReplayKey.json.data as Json).path.id).toBe(firstPathId);
 
-    const completeAgain = await req(`/api/v1/learning/runs/${runId}/complete`, {
+    const genConflict = await req("/api/v1/learning/path/generate", {
       method: "POST",
-      token: tokenA
+      cookie: cookieA,
+      headers: { "Idempotency-Key": lpGenKey },
+      body: { max_modules: 1, questions_per_module: 2 }
     });
-    expect(completeAgain.status).toBe(200);
-    expect((completeAgain.json.data as Json).already_completed).toBe(true);
+    expect(genConflict.status).toBe(409);
+    expect((genConflict.json.error as { code: string }).code).toBe("IDEMPOTENCY_CONFLICT");
 
-    const submitAfterComplete = await req(
-      `/api/v1/learning/runs/${runId}/activities/${activity1.key}/submit`,
-      {
-        method: "POST",
-        token: tokenA,
-        body: { response: correctResponse(activity1) }
-      }
-    );
-    expect(submitAfterComplete.status).toBe(409);
-    expect((submitAfterComplete.json.error as Json).code).toBe("RUN_COMPLETED");
-
-    // 11. Result endpoints work for the owner and don't leak to other users.
-    const resultRes = await req(`/api/v1/learning/runs/${runId}/result`, { token: tokenA });
-    expect(resultRes.status).toBe(200);
-    expect((resultRes.json.data as Json).run_id).toBe(runId);
-    const lessonResultRes = await req(
-      `/api/v1/learning/lessons/${firstLesson.key}/result`,
-      { token: tokenA }
-    );
-    expect(lessonResultRes.status).toBe(200);
-    expect((lessonResultRes.json.data as Json).run_id).toBe(runId);
-    expect(
-      (
-        await req(`/api/v1/learning/lessons/${firstLesson.key}/result`, { token: tokenB })
-      ).status
-    ).toBe(404);
-    expect(
-      (
-        await req(`/api/v1/learning/lessons/${lastLesson.key}/result`, { token: tokenA })
-      ).status
-    ).toBe(404);
-
-    // 12. After completion the next lesson unlocks and continue points to it.
-    const pathAfter = (await req("/api/v1/learning/path", { token: tokenA })).json
-      .data as Json;
-    expect(pathAfter.summary.completed_lessons).toBe(1);
-    expect(pathAfter.summary.progress_percent).toBe(Math.round((1 / LEARNING_LESSONS.length) * 100));
-    expect(pathAfter.summary.next_lesson_key).toBe(secondLesson.key);
-    expect(pathAfter.worlds[0].lessons[1].unlocked).toBe(true);
-    expect(pathAfter.worlds[0].lessons[1].status).toBe("available");
-    expect(pathAfter.worlds[0].progress_percent).toBe(
-      Math.round((1 / pathAfter.worlds[0].total_lessons) * 100)
-    );
-    expect(pathAfter.continue.mode).toBe("start");
-    expect(pathAfter.continue.lesson_key).toBe(secondLesson.key);
-
-    const worldRes = await req(`/api/v1/learning/worlds/${firstLesson.worldKey}`, {
-      token: tokenA
-    });
-    expect(worldRes.status).toBe(200);
-    expect((worldRes.json.data as Json).lessons[0].completed).toBe(true);
-    expect((worldRes.json.data as Json).lessons[1].unlocked).toBe(true);
-
-    // 13. Dashboard/progress summary reflects real learning progress.
-    const progressRes = await req("/api/v1/progress", { token: tokenA });
-    expect(progressRes.status).toBe(200);
-    const progData = progressRes.json.data as Json;
-    expect(progData.interview_stats.total_sessions).toBe(2);
-    expect(progData.interview_stats.completed_sessions).toBe(1);
-    expect(progData.learning_stats.total_worlds).toBe(10);
-    expect(progData.learning_stats.total_lessons).toBe(LEARNING_LESSONS.length);
-    expect(progData.learning_stats.lessons_completed).toBe(1);
-    expect(progData.learning_stats.lessons_in_progress).toBe(0);
-    expect(progData.learning_stats.progress_percent).toBe(
-      Math.round((1 / LEARNING_LESSONS.length) * 100)
-    );
-    expect(progData.learning_stats.total_runs).toBe(1);
-    expect(progData.learning_continue.mode).toBe("start");
-    expect(progData.learning_continue.lesson_key).toBe(secondLesson.key);
-    expect(progData.recent_learning_activity.length).toBe(4);
-    expect(progData.recent_learning_activity[0].lesson_key).toBe(firstLesson.key);
-    expect(progData.is_empty_state).toBe(false);
-
-    const dashboardRes = await req("/api/v1/dashboard", { token: tokenA });
-    expect(dashboardRes.status).toBe(200);
-    expect((dashboardRes.json.data as Json).learning_stats.lessons_completed).toBe(1);
-
-    const learningProgressRes = await req("/api/v1/learning/progress", { token: tokenA });
-    expect(learningProgressRes.status).toBe(200);
-    const lp = learningProgressRes.json.data as Json;
-    expect(lp.lessons.total_available).toBe(LEARNING_LESSONS.length);
-    expect(lp.lessons.completed).toBe(1);
-    expect(lp.activities.total_available).toBeGreaterThanOrEqual(135);
-    expect(lp.worlds.total_available).toBe(10);
-    expect(lp.continue.lesson_key).toBe(secondLesson.key);
-    expect(typeof lp.resources.total_available).toBe("number");
-
-    // 14. Repeating a completed lesson creates a new run and preserves old history.
-    const repeatRes = await req(`/api/v1/learning/lessons/${firstLesson.key}/runs`, {
+    // Page refresh / repeated call without key for identical evidence & config replays existing active path
+    const genRefreshReplay = await req("/api/v1/learning/path/generate", {
       method: "POST",
-      token: tokenA
+      cookie: cookieA,
+      body: { max_modules: 2, questions_per_module: 2 }
     });
-    expect(repeatRes.status).toBe(201);
-    const repeatData = repeatRes.json.data as Json;
-    expect(repeatData.resumed).toBe(false);
-    const repeatRunId = repeatData.run.id as string;
-    expect(repeatRunId).not.toBe(runId);
-    expect(repeatData.run.run_number).toBe(2);
-    expect(repeatData.run.is_repeat).toBe(true);
+    expect(genRefreshReplay.status).toBe(200);
+    expect((genRefreshReplay.json.data as Json).idempotent_replay).toBe(true);
+    expect((genRefreshReplay.json.data as Json).path.id).toBe(firstPathId);
 
-    const oldResult = await req(
-      `/api/v1/learning/lessons/${firstLesson.key}/result?run_id=${runId}`,
-      { token: tokenA }
-    );
-    expect(oldResult.status).toBe(200);
-    expect((oldResult.json.data as Json).run_id).toBe(runId);
-    expect((oldResult.json.data as Json).score.percent).toBe(100);
-    const newRunResult = await req(`/api/v1/learning/runs/${repeatRunId}/result`, {
-      token: tokenA
+    // T-06: Verify source_evaluation_ids and provenance stored in DB; editing target does NOT mutate path snapshot
+    const [storedPathRow] = await db
+      .select()
+      .from(learningPaths)
+      .where(eq(learningPaths.id, firstPathId))
+      .limit(1);
+    expect(storedPathRow).toBeTruthy();
+    expect(Array.isArray(storedPathRow?.evidenceSummaryJson?.source_evaluation_ids)).toBe(true);
+    expect((storedPathRow?.evidenceSummaryJson?.source_evaluation_ids as string[]).length).toBe(2);
+
+    await req(`/api/v1/interview-targets/${targetId}`, {
+      method: "PATCH",
+      cookie: cookieA,
+      body: { target_role: "Edited Target Role Snapshot Check" }
     });
-    expect(newRunResult.status).toBe(409);
-    expect((newRunResult.json.error as Json).code).toBe("RUN_NOT_COMPLETED");
-
-    const historyRes = await req("/api/v1/learning/history", { token: tokenA });
-    expect(historyRes.status).toBe(200);
-    const history = historyRes.json.data as Json;
-    expect(history.total).toBe(2);
-    const lessonRuns = history.runs.filter((run: Json) => run.lesson_key === firstLesson.key);
-    expect(lessonRuns).toHaveLength(2);
-    expect(lessonRuns.map((run: Json) => run.run_number).sort()).toEqual([1, 2]);
-    const completedHistory = lessonRuns.find((run: Json) => run.run_number === 1);
-    expect(completedHistory.status).toBe("completed");
-    expect(completedHistory.attempt_count).toBe(4);
-
-    // Resume now points to the in-progress repeat run.
-    const continueRes = await req("/api/v1/learning/continue", { token: tokenA });
-    expect(continueRes.status).toBe(200);
-    const continueData = continueRes.json.data as Json;
-    expect(continueData.continue.mode).toBe("resume");
-    expect(continueData.continue.run_id).toBe(repeatRunId);
-    expect(continueData.continue.lesson_key).toBe(firstLesson.key);
-    expect(continueData.continue.next_activity_key).toBe(activity1.key);
-
-    // Completing the repeat run does not remove the previous run.
-    const repeatDetail = await req(`/api/v1/learning/runs/${repeatRunId}`, { token: tokenA });
-    expect(repeatDetail.status).toBe(200);
-    expect((repeatDetail.json.data as Json).progress.completed_activities).toBe(0);
-    for (const activity of firstLesson.activities) {
-      const res = await req(
-        `/api/v1/learning/runs/${repeatRunId}/activities/${activity.key}/submit`,
-        { method: "POST", token: tokenA, body: { response: correctResponse(activity) } }
-      );
-      expect(res.status).toBe(201);
-    }
-    const repeatComplete = await req(`/api/v1/learning/runs/${repeatRunId}/complete`, {
-      method: "POST",
-      token: tokenA
+    const pathAfterTargetEdit = await req(`/api/v1/learning/path?target_id=${targetId}`, {
+      cookie: cookieA
     });
-    expect(repeatComplete.status).toBe(200);
-    const historyAfter = (await req("/api/v1/learning/history", { token: tokenA })).json
-      .data as Json;
-    expect(historyAfter.runs.filter((run: Json) => run.lesson_key === firstLesson.key)).toHaveLength(
-      2
-    );
-    const pathFinal = (await req("/api/v1/learning/path", { token: tokenA })).json.data as Json;
-    expect(pathFinal.summary.completed_lessons).toBe(1);
-    expect(pathFinal.continue.mode).toBe("start");
-    expect(pathFinal.continue.lesson_key).toBe(secondLesson.key);
+    expect((pathAfterTargetEdit.json.data as Json).path.target_role).toBe(originalPathTargetRole);
 
-    // Objective lesson types remain covered across the whole package.
-    expect(
-      LEARNING_LESSONS.flatMap((lesson) => lesson.activities).some((activity) =>
-        isObjectiveActivity(activity.type)
-      )
-    ).toBe(true);
-  });
+    const moduleId = genData.path.modules[0].module_id as string;
 
-  it("enforces cross-account isolation, privacy export, delete session, and delete account", async () => {
-    // User B MUST NOT read/modify User A's targets, sessions, or reports
-    expect((await req(`/api/v1/interview-targets/${targetId}`, { token: tokenB })).status).toBe(404);
-    expect((await req(`/api/v1/interview/sessions/${aiSessionId}`, { token: tokenB })).status).toBe(
+    // Fetch module detail
+    const modDetail = await req(`/api/v1/learning/path/modules/${moduleId}`, { cookie: cookieA });
+    expect(modDetail.status).toBe(200);
+    expect(JSON.stringify(modDetail.json.data)).not.toContain("correct_option_id");
+    expect(JSON.stringify(modDetail.json.data)).not.toContain("expected_elements");
+    expect(JSON.stringify(modDetail.json.data)).not.toContain("answer_key_token");
+
+    // Cross-account isolation (T-10 IDOR): User B cannot read or submit grading for User A's Learning Path or target
+    expect((await req(`/api/v1/learning/path?target_id=${targetId}`, { cookie: cookieB })).status).toBe(
       404
     );
     expect(
       (
-        await req(`/api/v1/interview/sessions/${aiSessionId}/next-question`, {
-          method: "POST",
-          token: tokenB
+        await req(`/api/v1/learning/path/modules/${moduleId}?path_id=${firstPathId}`, {
+          cookie: cookieB
         })
       ).status
     ).toBe(404);
-    expect((await req(`/api/v1/reports/${aiSessionId}`, { token: tokenB })).status).toBe(404);
+    expect(
+      (
+        await req(`/api/v1/learning/path/modules/${moduleId}/attempts?path_id=${firstPathId}`, {
+          method: "POST",
+          cookie: cookieB,
+          body: { submissions: [{ item_id: "item-mcq-1", selected_option_id: "B" }] }
+        })
+      ).status
+    ).toBe(404);
+
+    // Submit module test attempt (graded via AI service)
+    const lpAttKey = `lp-att-${suffix}`;
+    const validSubmissions = [
+      { item_id: "item-mcq-1", selected_option_id: "B" },
+      {
+        item_id: "item-star-1",
+        answer_text:
+          "Saya menambahkan composite index pada PostgreSQL sehingga latensi API turun dari 1.2 detik menjadi 180 milidetik."
+      }
+    ];
+    const attemptRes = await req(`/api/v1/learning/path/modules/${moduleId}/attempts`, {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": lpAttKey },
+      body: { submissions: validSubmissions }
+    });
+    expect(attemptRes.status).toBe(201);
+    const attemptData = attemptRes.json.data as Json;
+    expect(attemptData.result.passed).toBe(true);
+    expect(attemptData.result.score_percentage).toBe(100);
+    expect(attemptData.attempt_number).toBe(1);
+
+    // T-05: Retrying module attempt with same Idempotency-Key replays without incrementing attempt_number
+    const attemptReplay = await req(`/api/v1/learning/path/modules/${moduleId}/attempts`, {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": lpAttKey },
+      body: { submissions: validSubmissions }
+    });
+    expect(attemptReplay.status).toBe(200);
+    expect((attemptReplay.json.data as Json).idempotent_replay).toBe(true);
+    expect((attemptReplay.json.data as Json).attempt_number).toBe(1);
+    expect((attemptReplay.json.data as Json).attempt_id).toBe(attemptData.attempt_id);
+
+    // T-05: Same Idempotency-Key with different module answers returns 409 IDEMPOTENCY_CONFLICT
+    const attemptConflict = await req(`/api/v1/learning/path/modules/${moduleId}/attempts`, {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": lpAttKey },
+      body: { submissions: [{ item_id: "item-mcq-1", selected_option_id: "A" }] }
+    });
+    expect(attemptConflict.status).toBe(409);
+    expect((attemptConflict.json.error as { code: string }).code).toBe("IDEMPOTENCY_CONFLICT");
+
+    // T-06: Stored submission snapshot must NOT contain answer keys or private grading tokens
+    const [storedAttemptRow] = await db
+      .select()
+      .from(learningPathModuleAttempts)
+      .where(eq(learningPathModuleAttempts.id, attemptData.attempt_id as string))
+      .limit(1);
+    expect(JSON.stringify(storedAttemptRow?.submissionsJson ?? [])).not.toContain("correct_option_id");
+    expect(JSON.stringify(storedAttemptRow?.submissionsJson ?? [])).not.toContain("answer_key_token");
+
+    // Progress & dashboard reflect real personalized learning path progress
+    const progressRes = await req("/api/v1/progress", { cookie: cookieA });
+    expect(progressRes.status).toBe(200);
+    const progData = progressRes.json.data as Json;
+    expect(progData.learning_stats.has_active_path).toBe(true);
+    expect(progData.learning_stats.total_modules).toBe(1);
+    expect(progData.learning_stats.passed_modules).toBe(1);
+    expect(progData.learning_stats.total_attempts).toBe(1);
+    expect(progData.learning_stats.progress_percent).toBe(100);
+    expect(progData.recent_learning_activity).toHaveLength(1);
+    expect(progData.is_empty_state).toBe(false);
+
+    const historyRes = await req("/api/v1/learning/history", { cookie: cookieA });
+    expect(historyRes.status).toBe(200);
+    expect((historyRes.json.data as Json).paths).toHaveLength(1);
+    expect((historyRes.json.data as Json).recent_attempts).toHaveLength(1);
+
+    // Multi-target active Learning Path isolation (user_id, target_id) + concurrency test:
+    // Create Target 2 for User A and complete 2 evaluated turns on it
+    const target2Res = await req("/api/v1/interview-targets", {
+      method: "POST",
+      cookie: cookieA,
+      body: {
+        target_role: "Backend Engineer [[MOCK_LP_SLOW]]",
+        experience_level: "intermediate",
+        interview_language: "id-ID",
+        interview_type: "technical",
+        is_default: false
+      }
+    });
+    expect(target2Res.status).toBe(201);
+    const target2Id = (target2Res.json.data as Json).target.id as string;
+
+    const sess2Res = await req("/api/v1/interview/sessions", {
+      method: "POST",
+      cookie: cookieA,
+      body: { interview_target_id: target2Id, modality: "text", total_questions: 2, auto_start: true }
+    });
+    expect(sess2Res.status).toBe(201);
+    const sess2Id = (sess2Res.json.data as Json).session.id as string;
+
+    for (let i = 1; i <= 2; i += 1) {
+      const nq = await req(`/api/v1/interview/sessions/${sess2Id}/next-question`, {
+        method: "POST",
+        cookie: cookieA
+      });
+      expect(nq.status).toBe(201);
+      const tId = (nq.json.data as Json).turn.id as string;
+      const att = await req(`/api/v1/interview/sessions/${sess2Id}/turns/${tId}/attempts`, {
+        method: "POST",
+        cookie: cookieA,
+        body: {
+          transcript_text:
+            "Saat menangani lonjakan trafik API, saya menambahkan connection pooling dan index sehingga latensi turun 50 persen.",
+          transcript_source: "text"
+        }
+      });
+      expect(att.status).toBe(201);
+      const attId = (att.json.data as Json).id as string;
+      const sub = await req(`/api/v1/interview/attempts/${attId}/submit`, {
+        method: "POST",
+        cookie: cookieA,
+        headers: { "Idempotency-Key": `t2-sub-${i}-${suffix}` },
+        body: {}
+      });
+      expect(sub.status).toBe(201);
+    }
+
+    // T-06: Before completing Target 2's session, Target 2 MUST be ineligible (422)
+    const genT2Early = await req("/api/v1/learning/path/generate", {
+      method: "POST",
+      cookie: cookieA,
+      body: { target_id: target2Id, max_modules: 1, questions_per_module: 2 }
+    });
+    expect(genT2Early.status).toBe(422);
+
+    // T-05: Concurrent finalization of Target 2 session must succeed cleanly without duplicate reports
+    const [compT2A, compT2B] = await Promise.all([
+      req(`/api/v1/interview/sessions/${sess2Id}/complete`, { method: "POST", cookie: cookieA }),
+      req(`/api/v1/interview/sessions/${sess2Id}/complete`, { method: "POST", cookie: cookieA })
+    ]);
+    expect(compT2A.status).toBe(200);
+    expect(compT2B.status).toBe(200);
+
+    // T-06: Concurrent generation on Target 2 safely serializes ([201, 409]) with zero 500 errors
+    const [genT2First, genT2Concurrent] = await Promise.all([
+      req("/api/v1/learning/path/generate", {
+        method: "POST",
+        cookie: cookieA,
+        headers: { "Idempotency-Key": `lp-t2-a-${suffix}` },
+        body: { target_id: target2Id, max_modules: 1, questions_per_module: 2 }
+      }),
+      req("/api/v1/learning/path/generate", {
+        method: "POST",
+        cookie: cookieA,
+        headers: { "Idempotency-Key": `lp-t2-b-${suffix}` },
+        body: { target_id: target2Id, max_modules: 1, questions_per_module: 2 }
+      })
+    ]);
+    expect([genT2First.status, genT2Concurrent.status].sort()).toEqual([201, 409]);
+    const genT2 = genT2First.status === 201 ? genT2First : genT2Concurrent;
+    const pathT2Id = (genT2.json.data as Json).path.id as string;
+    expect((genT2.json.data as Json).path.target_id).toBe(target2Id);
+
+    const checkT1Before = await req(`/api/v1/learning/path?target_id=${targetId}`, { cookie: cookieA });
+    expect(checkT1Before.status).toBe(200);
+    const pathT1FirstId = (checkT1Before.json.data as Json).path.id as string;
+    expect(pathT1FirstId).not.toBe(pathT2Id);
+
+    // Generating a new path for Target 1 supersedes old Target 1 path, NOT Target 2's active path
+    const genT1Again = await req("/api/v1/learning/path/generate", {
+      method: "POST",
+      cookie: cookieA,
+      headers: { "Idempotency-Key": `lp-t1-again-${suffix}` },
+      body: { session_id: aiSessionId, target_id: targetId, max_modules: 1, questions_per_module: 2 }
+    });
+    expect(genT1Again.status).toBe(201);
+    const pathT1SecondId = (genT1Again.json.data as Json).path.id as string;
+    expect(pathT1SecondId).not.toBe(pathT1FirstId);
+
+    const checkT2After = await req(`/api/v1/learning/path?target_id=${target2Id}`, { cookie: cookieA });
+    expect(checkT2After.status).toBe(200);
+    expect((checkT2After.json.data as Json).path.id).toBe(pathT2Id);
+    expect((checkT2After.json.data as Json).path.status).toBe("active");
+
+    // User A Target 1 has max 1 active path, Target 2 has 1 active path, User B still has 0
+    const histAfter = (await req("/api/v1/learning/history", { cookie: cookieA })).json.data as Json;
+    const activePathsA = (histAfter.paths as Array<{ id: string; target_id: string; status: string }>)
+      .filter((p) => p.status === "active");
+    expect(activePathsA).toHaveLength(2);
+    expect(activePathsA.map((p) => p.target_id).sort()).toEqual([targetId, target2Id].sort());
+    expect(((await req("/api/v1/learning/path", { cookie: cookieB })).json.data as Json).path).toBeNull();
+
+    // Clean up extra session & target so subsequent privacy export counts remain exact
+    await req(`/api/v1/interview/sessions/${sess2Id}`, { method: "DELETE", cookie: cookieA });
+    await req(`/api/v1/interview-targets/${target2Id}`, { method: "DELETE", cookie: cookieA });
+  });
+
+  it("enforces cross-account isolation, privacy export, delete session, and delete account", async () => {
+    // User B MUST NOT read/modify/delete User A's targets, sessions, or reports
+    expect((await req(`/api/v1/interview-targets/${targetId}`, { cookie: cookieB })).status).toBe(404);
+    expect(
+      (
+        await req(`/api/v1/interview-targets/${targetId}`, {
+          method: "PATCH",
+          cookie: cookieB,
+          body: { target_role: "Hijacked Role" }
+        })
+      ).status
+    ).toBe(404);
+    expect((await req(`/api/v1/interview/sessions/${aiSessionId}`, { cookie: cookieB })).status).toBe(
+      404
+    );
+    expect(
+      (
+        await req(`/api/v1/interview/sessions/${aiSessionId}`, {
+          method: "DELETE",
+          cookie: cookieB
+        })
+      ).status
+    ).toBe(404);
+    expect(
+      (
+        await req(`/api/v1/interview/sessions/${aiSessionId}/next-question`, {
+          method: "POST",
+          cookie: cookieB
+        })
+      ).status
+    ).toBe(404);
+    expect((await req(`/api/v1/reports/${aiSessionId}`, { cookie: cookieB })).status).toBe(404);
+
+    // T-10: AI internal endpoint rejects requests without valid internal API key (401)
+    const unauthAiRes = await fetch(
+      new URL("/internal/v1/evidence-extractions", process.env.AI_SERVICE_BASE_URL),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      }
+    );
+    expect(unauthAiRes.status).toBe(401);
+
+    // Persisted-only report guarantee: deferredSessionId has no persisted report
+    expect((await req(`/api/v1/reports/${deferredSessionId}`, { cookie: cookieA })).status).toBe(404);
+    const reportsList = await req("/api/v1/reports", { cookie: cookieA });
+    expect(reportsList.status).toBe(200);
+    expect((reportsList.json.data as { total: number }).total).toBe(1);
 
     // Privacy info & export
-    const privInfo = await req("/api/v1/privacy", { token: tokenA });
+    const privInfo = await req("/api/v1/privacy", { cookie: cookieA });
     expect(privInfo.status).toBe(200);
 
-    const exported = await req("/api/v1/privacy/export", { token: tokenA });
+    const exported = await req("/api/v1/privacy/export", { cookie: cookieA });
     expect(exported.status).toBe(200);
     const exportData = exported.json.data as {
       interview_targets: unknown[];
       interview_sessions: unknown[];
       interview_reports: unknown[];
-      learning_lesson_runs: Array<{ userId: string }>;
-      learning_activity_attempts: Array<{ userId: string }>;
-      lesson_progress: unknown[];
+      learning_paths: unknown[];
+      learning_path_module_attempts: unknown[];
     };
     expect(exportData.interview_targets).toHaveLength(1);
     expect(exportData.interview_sessions).toHaveLength(2);
     expect(exportData.interview_reports).toHaveLength(1);
-    expect(exportData.lesson_progress).toHaveLength(1);
-    expect(exportData.learning_lesson_runs).toHaveLength(2);
-    expect(exportData.learning_activity_attempts).toHaveLength(7);
+    expect(exportData.learning_paths).toHaveLength(2);
+    expect(exportData.learning_path_module_attempts).toHaveLength(1);
 
     // Delete single session
     expect(
       (
         await req(`/api/v1/interview/sessions/${deferredSessionId}`, {
           method: "DELETE",
-          token: tokenA
+          cookie: cookieA
         })
       ).status
     ).toBe(200);
     expect(
-      (await req(`/api/v1/interview/sessions/${deferredSessionId}`, { token: tokenA })).status
+      (await req(`/api/v1/interview/sessions/${deferredSessionId}`, { cookie: cookieA })).status
     ).toBe(404);
 
+    // T-11: Derived coaching artifacts (review, summary, instructor) + caching + partial failure isolation + tracking compatibility
+    const coachRev1 = await req(`/api/v1/interview/sessions/${aiSessionId}/coaching/review`, {
+      method: "POST",
+      cookie: cookieA,
+      body: {}
+    });
+    expect(coachRev1.status).toBe(200);
+    const coachRev1Data = coachRev1.json.data as {
+      cached: boolean;
+      canonical_score_unchanged: boolean;
+      artifact: { artifact_role: string; canonical_score_authority: boolean; payload: Record<string, unknown> };
+    };
+    expect(coachRev1Data.cached).toBe(false);
+    expect(coachRev1Data.canonical_score_unchanged).toBe(true);
+    expect(coachRev1Data.artifact.artifact_role).toBe("derived_coaching");
+    expect(coachRev1Data.artifact.canonical_score_authority).toBe(false);
+
+    // Duplicate/refresh request reuses cached artifact without triggering duplicate LLM call
+    const coachRev2 = await req(`/api/v1/interview/sessions/${aiSessionId}/coaching/review`, {
+      method: "POST",
+      cookie: cookieA,
+      body: {}
+    });
+    expect(coachRev2.status).toBe(200);
+    expect((coachRev2.json.data as { cached: boolean }).cached).toBe(true);
+
+    // Summary artifact (bullet_points)
+    const coachSum = await req(`/api/v1/interview/sessions/${aiSessionId}/coaching/summary`, {
+      method: "POST",
+      cookie: cookieA,
+      body: { style: "bullet_points" }
+    });
+    expect(coachSum.status).toBe(200);
+    expect(
+      (coachSum.json.data as { artifact: { variant_key: string; canonical_score_authority: boolean } })
+        .artifact.variant_key
+    ).toBe("bullet_points");
+
+    // Per-turn Instructor artifact + partial failure isolation (report score MUST remain 82.5)
+    const reportForCoach = await req(`/api/v1/reports/${aiSessionId}`, { cookie: cookieA });
+    const firstTurnId = (
+      reportForCoach.json.data as { turns: Array<{ turn_id: string }> }
+    ).turns[0]!.turn_id;
+
+    const coachInst = await req(`/api/v1/interview/sessions/${aiSessionId}/coaching/instructor`, {
+      method: "POST",
+      cookie: cookieA,
+      body: { turn_id: firstTurnId, user_question: "Bagaimana memperbaiki bagian Result?" }
+    });
+    expect(coachInst.status).toBe(200);
+    const instPayloadStr = JSON.stringify(coachInst.json.data);
+    // Raw transcript is not persisted in derived coaching payload
+    expect(instPayloadStr).not.toContain("transcriptText");
+
+    const coachInstFail = await req(
+      `/api/v1/interview/sessions/${aiSessionId}/coaching/instructor`,
+      {
+        method: "POST",
+        cookie: cookieA,
+        body: { turn_id: firstTurnId, user_question: "[[MOCK_COACHING_FAIL]]", force_refresh: true }
+      }
+    );
+    expect(coachInstFail.status).toBe(503);
+
+    // Canonical report score remains untouched (82.5) despite coaching artifacts & partial failure
+    const reportAfterCoach = await req(`/api/v1/reports/${aiSessionId}`, { cookie: cookieA });
+    expect(reportAfterCoach.status).toBe(200);
+    expect(
+      (reportAfterCoach.json.data as { summary: { overall_score: number } }).summary.overall_score
+    ).toBe(82.5);
+
+    // Cross-user IDOR on coaching & tracking target filter
+    expect(
+      (await req(`/api/v1/interview/sessions/${aiSessionId}/coaching`, { cookie: cookieB })).status
+    ).toBe(404);
+    expect(
+      (
+        await req(`/api/v1/interview/sessions/${aiSessionId}/coaching/review`, {
+          method: "POST",
+          cookie: cookieB,
+          body: {}
+        })
+      ).status
+    ).toBe(404);
+
+    // Tracking with 1 scored completed session -> honest insufficient_data (never fabricates trend)
+    const trkOne = await req("/api/v1/progress/tracking", { cookie: cookieA });
+    expect(trkOne.status).toBe(200);
+    const trkOneData = trkOne.json.data as {
+      status: string;
+      learning_progress_separate: boolean;
+      ai_tracking: unknown;
+      official_metrics: { valid_scored_sessions: number };
+    };
+    expect(trkOneData.status).toBe("insufficient_data");
+    expect(trkOneData.learning_progress_separate).toBe(true);
+    expect(trkOneData.ai_tracking).toBeNull();
+    expect(trkOneData.official_metrics.valid_scored_sessions).toBe(1);
+
     // Clean up test accounts
-    expect((await req("/api/v1/account", { method: "DELETE", token: tokenA })).status).toBe(200);
-    expect((await req("/api/v1/account", { method: "DELETE", token: tokenB })).status).toBe(200);
-    expect((await req("/api/v1/account", { method: "DELETE", token: tokenAdmin })).status).toBe(
+    expect((await req("/api/v1/account", { method: "DELETE", cookie: cookieA })).status).toBe(200);
+    expect((await req("/api/v1/account", { method: "DELETE", cookie: cookieB })).status).toBe(200);
+    expect((await req("/api/v1/account", { method: "DELETE", cookie: cookieAdmin })).status).toBe(
       200
     );
-    expect((await req("/api/v1/me", { token: tokenA })).status).toBe(401);
+    expect((await req("/api/v1/me", { cookie: cookieA })).status).toBe(401);
   });
 });

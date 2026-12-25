@@ -1,10 +1,23 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
-import { bearer } from "better-auth/plugins";
 import { db } from "../db/client.js";
 import { account, session, user, verification } from "../db/schema/auth.js";
 import { corsOrigins, env, googleOAuthConfigured } from "./env.js";
-import { mailer } from "../services/mailer.js";
+
+const useSecureCookies = env.isProduction || env.AUTH_BASE_URL.startsWith("https://");
+
+export const authSecurityConfig = {
+  emailAndPasswordEnabled: false,
+  bearerPluginEnabled: false,
+  googleOAuthConfigured,
+  useSecureCookies,
+  cookieHttpOnly: true,
+  cookieSameSite: env.AUTH_COOKIE_SAME_SITE,
+  cookiePrefix: "inkarier",
+  sessionExpiresInSeconds: 60 * 60 * 24 * 7,
+  sessionUpdateAgeSeconds: 60 * 60 * 24,
+  trustedOrigins: corsOrigins
+} as const;
 
 export const auth = betterAuth({
   secret: env.AUTH_SECRET,
@@ -24,19 +37,18 @@ export const auth = betterAuth({
       }
     }
   },
-  emailAndPassword: {
-    enabled: true,
-    minPasswordLength: 8,
-    maxPasswordLength: 128,
-    requireEmailVerification: env.AUTH_REQUIRE_EMAIL_VERIFICATION,
-    sendResetPassword: async ({ user: authUser, url }) => {
-      mailer.sendPasswordReset(authUser.email, url);
-    }
+  session: {
+    expiresIn: authSecurityConfig.sessionExpiresInSeconds,
+    updateAge: authSecurityConfig.sessionUpdateAgeSeconds
   },
-  emailVerification: {
-    sendOnSignUp: true,
-    sendVerificationEmail: async ({ user: authUser, url }) => {
-      mailer.sendEmailVerification(authUser.email, url);
+  emailAndPassword: {
+    enabled: false
+  },
+  account: {
+    accountLinking: {
+      enabled: true,
+      disableImplicitLinking: true,
+      allowDifferentEmails: false
     }
   },
   socialProviders: googleOAuthConfigured
@@ -47,9 +59,16 @@ export const auth = betterAuth({
         }
       }
     : {},
-  plugins: [bearer()],
+  plugins: [],
   advanced: {
-    cookiePrefix: "inkarier"
+    cookiePrefix: authSecurityConfig.cookiePrefix,
+    useSecureCookies,
+    defaultCookieAttributes: {
+      httpOnly: true,
+      secure: useSecureCookies,
+      sameSite: env.AUTH_COOKIE_SAME_SITE,
+      path: "/"
+    }
   }
 });
 

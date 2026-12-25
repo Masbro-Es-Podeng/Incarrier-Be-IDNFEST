@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 import { auth } from "../config/auth.js";
 import { AppError } from "../lib/errors.js";
+import { logger } from "../observability/logger.js";
 import type { AppEnv, UserRole } from "../types/app.js";
 
 function normalizeRole(role: unknown): UserRole {
@@ -12,8 +13,17 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   let resolved: Awaited<ReturnType<typeof auth.api.getSession>> = null;
   try {
     resolved = await auth.api.getSession({ headers: c.req.raw.headers });
-  } catch {
-    resolved = null;
+  } catch (error) {
+    logger.error("auth_session_lookup_failed", {
+      request_id: c.get("requestId"),
+      error_name: error instanceof Error ? error.name : "unknown"
+    });
+    throw new AppError(
+      "AUTH_DEPENDENCY_UNAVAILABLE",
+      503,
+      "Authentication service is temporarily unavailable. Please retry.",
+      { retryable: true }
+    );
   }
 
   if (!resolved) {

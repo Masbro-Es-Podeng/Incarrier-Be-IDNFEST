@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { db, type DbClient } from "../../db/client.js";
 import { modelManifests, rubricVersions } from "../../db/schema/governance.js";
 import {
@@ -7,7 +7,6 @@ import {
   interviewTargets,
   interviewTurnAttempts,
   interviewTurns,
-  questionBank,
   turnEvaluations
 } from "../../db/schema/interview.js";
 import { userProfiles } from "../../db/schema/profile.js";
@@ -17,7 +16,6 @@ export type TurnRow = typeof interviewTurns.$inferSelect;
 export type AttemptRow = typeof interviewTurnAttempts.$inferSelect;
 export type EvaluationRow = typeof turnEvaluations.$inferSelect;
 export type ReportRow = typeof interviewReports.$inferSelect;
-export type QuestionRow = typeof questionBank.$inferSelect;
 
 export async function listSessionsByUser(
   userId: string,
@@ -102,26 +100,6 @@ export async function findUserProfile(userId: string, client: DbClient = db) {
     .where(eq(userProfiles.userId, userId))
     .limit(1);
   return row;
-}
-
-export async function listPublishedQuestions(
-  locale: string,
-  client: DbClient = db,
-  options: { allowTestFixture?: boolean } = {}
-): Promise<QuestionRow[]> {
-  const allowFixture = options.allowTestFixture ?? process.env.NODE_ENV === "test";
-  const conditions = [
-    eq(questionBank.locale, locale),
-    eq(questionBank.lifecycleStatus, "published")
-  ];
-  if (!allowFixture) {
-    conditions.push(ne(questionBank.source, "team_curated_fixture"));
-  }
-  return client
-    .select()
-    .from(questionBank)
-    .where(and(...conditions))
-    .orderBy(asc(questionBank.questionCode));
 }
 
 export async function listTurnsBySession(

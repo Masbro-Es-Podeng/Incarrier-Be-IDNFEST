@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { getAuthUser, jsonData, parseJsonBody, parseUuidParam } from "../../lib/http.js";
 import { requireAuth } from "../../middleware/auth.js";
+import { requireOnboardingComplete } from "../../middleware/guards.js";
 import type { AppEnv } from "../../types/app.js";
 import { createInterviewTargetSchema, updateInterviewTargetSchema } from "./schemas.js";
 import {
@@ -12,7 +13,7 @@ import {
 } from "./service.js";
 
 export const interviewTargetRoutes = new Hono<AppEnv>();
-interviewTargetRoutes.use("*", requireAuth);
+interviewTargetRoutes.use("*", requireAuth, requireOnboardingComplete);
 
 interviewTargetRoutes.get("/", async (c) => {
   const user = getAuthUser(c);

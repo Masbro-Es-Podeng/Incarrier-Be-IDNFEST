@@ -16,7 +16,6 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:seed": "tsx src/db/seed/seed.ts",
-    "db:seed:fixture": "tsx src/db/seed/seed-fixture.ts",
     "admin:promote": "tsx src/db/seed/promote-admin.ts",
     "mock:ai": "tsx tests/mock-ai-server.ts"
   },
@@ -26,6 +25,7 @@
     "dotenv": "^16.6.1",
     "drizzle-orm": "^0.45.4",
     "hono": "^4.9.0",
+    "ioredis": "^6.2.0",
     "jose": "^6.1.0",
     "pg": "^8.23.1",
     "zod": "^3.25.0"

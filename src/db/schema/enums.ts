@@ -22,13 +22,10 @@ export const experienceLevelEnum = pgEnum("experience_level", [
   "advanced"
 ]);
 
-export const riasecDimensionEnum = pgEnum("riasec_dimension", ["R", "I", "A", "S", "E", "C"]);
-
-export const riasecAttemptStatusEnum = pgEnum("riasec_attempt_status", [
-  "in_progress",
-  "submitted"
-]);
-
+/**
+ * @deprecated T-16 legacy enum (0 live table column references post-migration 0004).
+ * Kept non-destructively until staging/production DROP TYPE approval & backup sign-off.
+ */
 export const lifecycleStatusEnum = pgEnum("lifecycle_status", [
   "draft",
   "review",
@@ -42,51 +39,6 @@ export const contentApprovalStatusEnum = pgEnum("content_approval_status", [
   "approved",
   "retired",
   "test_fixture"
-]);
-
-export const recommendationRunStatusEnum = pgEnum("recommendation_run_status", [
-  "completed",
-  "failed"
-]);
-
-export const skillProgressStatusEnum = pgEnum("skill_progress_status", [
-  "todo",
-  "learning",
-  "done"
-]);
-
-export const evidenceTypeEnum = pgEnum("evidence_type", [
-  "project",
-  "pkl",
-  "organization",
-  "task",
-  "portfolio",
-  "other"
-]);
-
-export const roadmapPlanStatusEnum = pgEnum("roadmap_plan_status", ["active", "archived"]);
-
-export const roadmapItemStatusEnum = pgEnum("roadmap_item_status", [
-  "todo",
-  "learning",
-  "done"
-]);
-
-export const resourceFormatEnum = pgEnum("resource_format", [
-  "article",
-  "video",
-  "course",
-  "documentation",
-  "tutorial",
-  "book",
-  "other"
-]);
-
-export const resourceLevelEnum = pgEnum("resource_level", [
-  "beginner",
-  "intermediate",
-  "advanced",
-  "all"
 ]);
 
 export const questionTypeEnum = pgEnum("question_type", [
@@ -175,22 +127,6 @@ export const evidenceStatusEnum = pgEnum("evidence_status", [
   "NOT_MENTIONED",
   "AMBIGUOUS",
   "NOT_APPLICABLE"
-]);
-
-export const preparationRunStatusEnum = pgEnum("preparation_run_status", [
-  "pending",
-  "processing",
-  "completed",
-  "partial",
-  "failed"
-]);
-
-export const preparationStepStatusEnum = pgEnum("preparation_step_status", [
-  "pending",
-  "processing",
-  "completed",
-  "failed",
-  "skipped"
 ]);
 
 export const manifestTypeEnum = pgEnum("manifest_type", [

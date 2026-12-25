@@ -10,7 +10,6 @@ import { AppError, isAppError } from "./lib/errors.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { rateLimit } from "./middleware/rate-limit.js";
 import { logger } from "./observability/logger.js";
-import { getDevOutbox } from "./services/mailer.js";
 import healthRoutes from "./routes/health.js";
 import { profileRoutes } from "./modules/identity/routes.js";
 import { consentRoutes } from "./modules/consent/routes.js";
@@ -43,8 +42,7 @@ app.use(
       "X-Request-Id",
       "Retry-After",
       "X-RateLimit-Limit",
-      "X-RateLimit-Remaining",
-      "set-auth-token"
+      "X-RateLimit-Remaining"
     ],
     credentials: true,
     maxAge: 600
@@ -53,6 +51,19 @@ app.use(
 
 app.use("*", secureHeaders());
 app.use("/api/*", bodyLimit({ maxSize: 1024 * 1024 }));
+
+const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+// Defense-in-depth CSRF Origin verification for cookie-authenticated API mutations.
+app.use("/api/v1/*", async (c, next) => {
+  if (MUTATING_HTTP_METHODS.has(c.req.method)) {
+    const origin = c.req.header("Origin");
+    if (origin && !corsOrigins.includes(origin)) {
+      throw new AppError("FORBIDDEN", 403, "Cross-origin request from untrusted origin.");
+    }
+  }
+  await next();
+});
 
 app.use(
   "/api/*",
@@ -91,23 +102,14 @@ app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
 app.route("/health", healthRoutes);
 app.route("/api/v1", profileRoutes);
 app.route("/api/v1/consents", consentRoutes);
+app.route("/api/v1", settingsRoutes);
+app.route("/api/v1", privacyRoutes);
 app.route("/api/v1/interview-targets", interviewTargetRoutes);
 app.route("/api/v1", learningRoutes);
 app.route("/api/v1/interview", interviewRoutes);
 app.route("/api/v1", reportRoutes);
 app.route("/api/v1", progressRoutes);
-app.route("/api/v1", settingsRoutes);
-app.route("/api/v1", privacyRoutes);
 app.route("/api/v1/admin", adminRoutes);
-
-if (!env.isProduction) {
-  app.get("/api/v1/dev/outbox", (c) =>
-    c.json({
-      data: getDevOutbox(),
-      meta: { request_id: c.get("requestId") }
-    })
-  );
-}
 
 app.get("/api/v1", (c) =>
   c.json({
