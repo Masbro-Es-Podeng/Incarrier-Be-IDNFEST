@@ -36,6 +36,10 @@ export const userProfiles = pgTable("user_profiles", {
   location: text("location"),
   onboardingStep: text("onboarding_step"),
   onboardingCompletedAt: timestamp("onboarding_completed_at", { withTimezone: true }),
+  /**
+   * @deprecated T-16 legacy pre-ADR-015 column (no longer written by BE/FE).
+   * Preserved non-destructively (BLOCKED_PENDING_APPROVAL for staging/production DROP COLUMN).
+   */
   preparationCompletedAt: timestamp("preparation_completed_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()

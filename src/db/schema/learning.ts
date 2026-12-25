@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
   check,
@@ -5,196 +6,161 @@ import {
   integer,
   jsonb,
   pgTable,
+  real,
   text,
   timestamp,
-  unique,
   uniqueIndex,
   uuid
 } from "drizzle-orm/pg-core";
-import { sql } from "drizzle-orm";
 import { user } from "./auth.js";
-import { lifecycleStatusEnum, resourceLevelEnum } from "./enums.js";
-import { learningResources } from "./resources.js";
+import { interviewReports, interviewSessions, interviewTargets } from "./interview.js";
 
-export const learningUnits = pgTable(
-  "learning_units",
+export type LearningPathTestOptionSnapshot = {
+  option_id: string;
+  text: string;
+};
+
+export type LearningPathTestItemSnapshot = {
+  item_id: string;
+  test_type: "multiple_choice" | "error_spotting" | "star_scenario";
+  target_dimension: string;
+  difficulty: "entry" | "junior" | "intermediate" | "senior";
+  prompt: string;
+  context_excerpt: string | null;
+  options: LearningPathTestOptionSnapshot[];
+  /** Stored server-side only; stripped before sending to FE. */
+  correct_option_id: string | null;
+  explanation: string;
+  expected_elements: string[];
+  points: number;
+};
+
+export type LearningPathModuleSnapshot = {
+  module_id: string;
+  order: number;
+  title: string;
+  target_dimension: string;
+  priority: "high" | "medium" | "low";
+  objective: string;
+  estimated_minutes: number;
+  pass_threshold_score: number;
+  practice_tips: string[];
+  test_items: LearningPathTestItemSnapshot[];
+};
+
+export type LearningPathSubmissionSnapshot = {
+  item_id: string;
+  selected_option_id: string | null;
+  answer_text: string | null;
+  time_spent_seconds: number | null;
+};
+
+/**
+ * AI-generated Personalized Learning Path snapshot (ADR-005, ADR-007, ADR-015).
+ * Generated exclusively from actual evaluated interview evidence via AI service.
+ * Answer keys and answerKeyToken are kept server-side and never exposed to clients.
+ */
+export const learningPaths = pgTable(
+  "learning_paths",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    slug: text("slug").notNull().unique(),
-    title: text("title").notNull(),
-    description: text("description"),
-    category: text("category").default("interview_fundamentals").notNull(),
-    level: resourceLevelEnum("level").default("all").notNull(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    targetId: uuid("target_id")
+      .notNull()
+      .references(() => interviewTargets.id, { onDelete: "cascade" }),
+    sourceSessionId: uuid("source_session_id").references(() => interviewSessions.id, {
+      onDelete: "set null"
+    }),
+    sourceReportId: uuid("source_report_id").references(() => interviewReports.id, {
+      onDelete: "set null"
+    }),
+    aiPathId: text("ai_path_id").notNull(),
+    status: text("status").default("active").notNull(),
+    targetRole: text("target_role").notNull(),
+    experienceLevel: text("experience_level").notNull(),
     locale: text("locale").default("id-ID").notNull(),
-    orderIndex: integer("order_index").default(1).notNull(),
-    estimatedMinutes: integer("estimated_minutes"),
-    lifecycleStatus: lifecycleStatusEnum("lifecycle_status").default("published").notNull(),
+    summary: text("summary").notNull(),
+    focusDimensionsJson: jsonb("focus_dimensions_json").$type<string[]>().default([]).notNull(),
+    estimatedTotalMinutes: integer("estimated_total_minutes").notNull(),
+    modulesSnapshotJson: jsonb("modules_snapshot_json")
+      .$type<LearningPathModuleSnapshot[]>()
+      .default([])
+      .notNull(),
+    answerKeyToken: text("answer_key_token"),
+    evidenceSummaryJson: jsonb("evidence_summary_json")
+      .$type<Record<string, unknown>>()
+      .default({})
+      .notNull(),
+    source: text("source").default("ai_service").notNull(),
+    modelManifestVersion: text("model_manifest_version"),
+    rubricVersion: text("rubric_version"),
+    promptVersion: text("prompt_version"),
+    idempotencyKey: text("idempotency_key"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
   },
   (table) => [
-    index("learning_units_locale_status_idx").on(table.locale, table.lifecycleStatus),
-    index("learning_units_order_idx").on(table.orderIndex)
-  ]
-);
-
-export const learningLessons = pgTable(
-  "learning_lessons",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    unitId: uuid("unit_id")
-      .notNull()
-      .references(() => learningUnits.id, { onDelete: "cascade" }),
-    slug: text("slug").notNull(),
-    title: text("title").notNull(),
-    summary: text("summary"),
-    contentMarkdown: text("content_markdown").notNull(),
-    orderIndex: integer("order_index").default(1).notNull(),
-    estimatedMinutes: integer("estimated_minutes"),
-    lifecycleStatus: lifecycleStatusEnum("lifecycle_status").default("published").notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (table) => [
-    unique("learning_lessons_unit_slug_uq").on(table.unitId, table.slug),
-    unique("learning_lessons_unit_order_uq").on(table.unitId, table.orderIndex),
-    index("learning_lessons_unit_idx").on(table.unitId, table.orderIndex)
-  ]
-);
-
-export const userLessonProgress = pgTable(
-  "user_lesson_progress",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
-    unitId: uuid("unit_id")
-      .notNull()
-      .references(() => learningUnits.id, { onDelete: "cascade" }),
-    lessonId: uuid("lesson_id")
-      .notNull()
-      .references(() => learningLessons.id, { onDelete: "cascade" }),
-    isCompleted: boolean("is_completed").default(false).notNull(),
-    progressPercent: integer("progress_percent").default(0).notNull(),
-    completedAt: timestamp("completed_at", { withTimezone: true }),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (table) => [
-    unique("user_lesson_progress_user_lesson_uq").on(table.userId, table.lessonId),
-    check(
-      "user_lesson_progress_percent_check",
-      sql`progress_percent >= 0 and progress_percent <= 100`
-    ),
-    index("user_lesson_progress_user_unit_idx").on(table.userId, table.unitId)
-  ]
-);
-
-export const userLearningBookmarks = pgTable(
-  "user_learning_bookmarks",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
-    resourceId: uuid("resource_id")
-      .notNull()
-      .references(() => learningResources.id, { onDelete: "cascade" }),
-    isBookmarked: boolean("is_bookmarked").default(true).notNull(),
-    isCompleted: boolean("is_completed").default(false).notNull(),
-    progressPercent: integer("progress_percent").default(0).notNull(),
-    completedAt: timestamp("completed_at", { withTimezone: true }),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (table) => [
-    unique("user_learning_bookmarks_user_resource_uq").on(table.userId, table.resourceId),
-    check(
-      "user_learning_bookmarks_progress_check",
-      sql`progress_percent >= 0 and progress_percent <= 100`
-    ),
-    index("user_learning_bookmarks_user_idx").on(table.userId)
-  ]
-);
-
-/* ------------------------------------------------------------------ */
-/* Universal Interview Learning Path (konten milik BE, versi terkunci) */
-/* ------------------------------------------------------------------ */
-
-export const learningLessonRuns = pgTable(
-  "learning_lesson_runs",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
-    lessonKey: text("lesson_key").notNull(),
-    worldKey: text("world_key").notNull(),
-    contentVersion: text("content_version").notNull(),
-    lessonVersion: integer("lesson_version").notNull(),
-    runNumber: integer("run_number").notNull(),
-    status: text("status").default("in_progress").notNull(),
-    lastActivityKey: text("last_activity_key"),
-    startedAt: timestamp("started_at", { withTimezone: true }).defaultNow().notNull(),
-    completedAt: timestamp("completed_at", { withTimezone: true }),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (table) => [
-    unique("learning_lesson_runs_user_lesson_run_uq").on(
+    check("learning_paths_status_check", sql`status in ('active', 'superseded')`),
+    check("learning_paths_estimated_minutes_check", sql`estimated_total_minutes >= 0`),
+    uniqueIndex("learning_paths_user_idempotency_uq").on(table.userId, table.idempotencyKey),
+    uniqueIndex("learning_paths_one_active_per_user_target_uq")
+      .on(table.userId, table.targetId)
+      .where(sql`status = 'active'`),
+    index("learning_paths_user_target_status_idx").on(
       table.userId,
-      table.lessonKey,
-      table.runNumber
+      table.targetId,
+      table.status,
+      table.createdAt
     ),
-    check(
-      "learning_lesson_runs_status_check",
-      sql`status in ('in_progress', 'completed')`
-    ),
-    check("learning_lesson_runs_run_number_check", sql`run_number >= 1`),
-    index("learning_lesson_runs_user_status_idx").on(table.userId, table.status),
-    index("learning_lesson_runs_user_lesson_idx").on(table.userId, table.lessonKey),
-    index("learning_lesson_runs_user_updated_idx").on(table.userId, table.updatedAt)
+    index("learning_paths_user_created_idx").on(table.userId, table.createdAt)
   ]
 );
 
-export const learningActivityAttempts = pgTable(
-  "learning_activity_attempts",
+/**
+ * Graded practice test attempts on a personalized learning path module (ADR-007).
+ */
+export const learningPathModuleAttempts = pgTable(
+  "learning_path_module_attempts",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    runId: uuid("run_id")
+    pathId: uuid("path_id")
       .notNull()
-      .references(() => learningLessonRuns.id, { onDelete: "cascade" }),
+      .references(() => learningPaths.id, { onDelete: "cascade" }),
     userId: text("user_id")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
-    activityKey: text("activity_key").notNull(),
-    activityType: text("activity_type").notNull(),
+    moduleId: text("module_id").notNull(),
     attemptNumber: integer("attempt_number").notNull(),
-    response: jsonb("response").$type<Record<string, unknown>>().default({}).notNull(),
-    isCorrect: boolean("is_correct"),
-    score: integer("score"),
-    maxScore: integer("max_score"),
+    submissionsJson: jsonb("submissions_json")
+      .$type<LearningPathSubmissionSnapshot[]>()
+      .default([])
+      .notNull(),
+    resultJson: jsonb("result_json").$type<Record<string, unknown>>().default({}).notNull(),
+    earnedPoints: real("earned_points").notNull(),
+    maxPoints: integer("max_points").notNull(),
+    scorePercentage: real("score_percentage").notNull(),
+    passed: boolean("passed").notNull(),
     idempotencyKey: text("idempotency_key"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull()
   },
   (table) => [
-    uniqueIndex("learning_activity_attempts_run_activity_number_uq").on(
-      table.runId,
-      table.activityKey,
+    uniqueIndex("learning_path_module_attempts_path_module_num_uq").on(
+      table.pathId,
+      table.moduleId,
       table.attemptNumber
     ),
-    uniqueIndex("learning_activity_attempts_run_activity_idempotency_uq").on(
-      table.runId,
-      table.activityKey,
+    uniqueIndex("learning_path_module_attempts_user_idempotency_uq").on(
+      table.userId,
       table.idempotencyKey
     ),
     check(
-      "learning_activity_attempts_score_check",
-      sql`score is null or (score >= 0 and score <= 100)`
+      "learning_path_module_attempts_score_check",
+      sql`score_percentage >= 0 and score_percentage <= 100`
     ),
-    check("learning_activity_attempts_attempt_number_check", sql`attempt_number >= 1`),
-    index("learning_activity_attempts_user_created_idx").on(table.userId, table.createdAt),
-    index("learning_activity_attempts_run_activity_idx").on(table.runId, table.activityKey)
+    check("learning_path_module_attempts_attempt_number_check", sql`attempt_number >= 1`),
+    index("learning_path_module_attempts_path_module_idx").on(table.pathId, table.moduleId),
+    index("learning_path_module_attempts_user_created_idx").on(table.userId, table.createdAt)
   ]
 );

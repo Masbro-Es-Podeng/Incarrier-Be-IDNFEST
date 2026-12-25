@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { and, asc, desc, eq, or } from "drizzle-orm";
+import { z } from "zod";
 import { db } from "../../db/client.js";
 import {
   interviewReports,
@@ -8,14 +9,66 @@ import {
   interviewTurns,
   turnEvaluations
 } from "../../db/schema/interview.js";
+import { env } from "../../config/env.js";
 import { AppError } from "../../lib/errors.js";
-import { getAuthUser, jsonData, parseQueryParam, parseUuidParam } from "../../lib/http.js";
+import {
+  getAuthUser,
+  jsonData,
+  parseJsonBody,
+  parseQueryParam,
+  parseUuidParam
+} from "../../lib/http.js";
 import { roundTo } from "../../lib/math.js";
 import { requireAuth } from "../../middleware/auth.js";
+import { requireOnboardingComplete } from "../../middleware/guards.js";
+import { rateLimit } from "../../middleware/rate-limit.js";
+import {
+  generateSessionCoachingReview,
+  generateSessionCoachingSummary,
+  generateTurnCoachingInstructor,
+  listSessionCoachingArtifacts
+} from "./coaching.js";
 import type { AppEnv } from "../../types/app.js";
 
+const coachingReviewBodySchema = z
+  .object({
+    force_refresh: z.boolean().optional().default(false)
+  })
+  .strict()
+  .optional()
+  .default({});
+
+const coachingSummaryBodySchema = z
+  .object({
+    style: z.enum(["brief", "detailed", "bullet_points"]).optional().default("brief"),
+    force_refresh: z.boolean().optional().default(false)
+  })
+  .strict()
+  .optional()
+  .default({});
+
+const coachingInstructorBodySchema = z
+  .object({
+    turn_id: z.string().uuid(),
+    user_question: z.string().trim().max(1000).nullable().optional(),
+    force_refresh: z.boolean().optional().default(false)
+  })
+  .strict();
+
 export const reportRoutes = new Hono<AppEnv>();
-reportRoutes.use("*", requireAuth);
+reportRoutes.use("/reports", requireAuth, requireOnboardingComplete);
+reportRoutes.use("/reports/*", requireAuth, requireOnboardingComplete);
+reportRoutes.use("/interview/sessions/:id/report", requireAuth, requireOnboardingComplete);
+reportRoutes.use("/interview/sessions/:id/coaching", requireAuth, requireOnboardingComplete);
+reportRoutes.use("/interview/sessions/:id/coaching/*", requireAuth, requireOnboardingComplete);
+reportRoutes.use(
+  "/interview/sessions/:id/coaching/*",
+  rateLimit({
+    bucket: "ai_coaching",
+    limit: env.EVALUATION_RATE_LIMIT_MAX,
+    windowMs: env.RATE_LIMIT_WINDOW_MS
+  })
+);
 
 async function buildSessionReport(userId: string, sessionId: string) {
   const [session] = await db
@@ -264,36 +317,39 @@ reportRoutes.get("/reports", async (c) => {
       .select()
       .from(interviewReports)
       .where(eq(interviewReports.userId, user.id))
-      .orderBy(desc(interviewReports.createdAt)),
+      .orderBy(desc(interviewReports.createdAt))
+      .limit(limit)
+      .offset(offset),
     db
       .select()
       .from(interviewSessions)
       .where(eq(interviewSessions.userId, user.id))
-      .orderBy(desc(interviewSessions.createdAt))
-      .limit(limit)
-      .offset(offset)
   ]);
 
-  const reportBySession = new Map(reports.map((r) => [r.sessionId, r]));
+  const sessionById = new Map(sessions.map((s) => [s.id, s]));
 
-  const items = sessions.map((s) => {
-    const rep = reportBySession.get(s.id);
-    return {
-      report_id: rep?.id ?? null,
-      session_id: s.id,
-      target_role: s.targetRole,
-      company_name: s.companyName,
-      interview_type: s.interviewType,
-      modality: s.modality,
-      session_status: s.status,
-      evaluation_status: rep?.status ?? (s.status === "completed" ? "pending" : "pending"),
-      overall_score: rep?.overallScore ?? null,
-      evaluation_version: rep?.evaluationVersion ?? null,
-      generated_at: rep?.generatedAt?.toISOString() ?? null,
-      created_at: s.createdAt.toISOString(),
-      completed_at: s.completedAt?.toISOString() ?? null
-    };
-  });
+  // Only return reports that are actually persisted in interview_reports.
+  const items = reports
+    .map((rep) => {
+      const s = sessionById.get(rep.sessionId);
+      if (!s) return null;
+      return {
+        report_id: rep.id,
+        session_id: s.id,
+        target_role: rep.targetRole || s.targetRole,
+        company_name: s.companyName,
+        interview_type: s.interviewType,
+        modality: s.modality,
+        session_status: s.status,
+        evaluation_status: rep.status,
+        overall_score: rep.overallScore ?? null,
+        evaluation_version: rep.evaluationVersion ?? null,
+        generated_at: rep.generatedAt?.toISOString() ?? null,
+        created_at: rep.createdAt.toISOString(),
+        completed_at: s.completedAt?.toISOString() ?? null
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
 
   return jsonData(c, {
     reports: items,
@@ -316,8 +372,11 @@ reportRoutes.get("/reports/:id", async (c) => {
     )
     .limit(1);
 
-  const sessionId = reportRow ? reportRow.sessionId : id;
-  const report = await buildSessionReport(user.id, sessionId);
+  if (!reportRow) {
+    throw new AppError("REPORT_NOT_FOUND", 404, "Interview report was not found.");
+  }
+
+  const report = await buildSessionReport(user.id, reportRow.sessionId);
   return jsonData(c, report);
 });
 
@@ -326,6 +385,58 @@ reportRoutes.get("/interview/sessions/:id/report", async (c) => {
   const sessionId = parseUuidParam(c.req.param("id"), "id");
   const report = await buildSessionReport(user.id, sessionId);
   return jsonData(c, report);
+});
+
+reportRoutes.get("/interview/sessions/:id/coaching", async (c) => {
+  const user = getAuthUser(c);
+  const sessionId = parseUuidParam(c.req.param("id"), "id");
+  const data = await listSessionCoachingArtifacts(user.id, sessionId);
+  return jsonData(c, data);
+});
+
+reportRoutes.post("/interview/sessions/:id/coaching/review", async (c) => {
+  const user = getAuthUser(c);
+  const sessionId = parseUuidParam(c.req.param("id"), "id");
+  const body = await parseJsonBody(c, coachingReviewBodySchema);
+  const data = await generateSessionCoachingReview({
+    userId: user.id,
+    sessionId,
+    requestId: c.get("requestId"),
+    forceRefresh: body.force_refresh,
+    idempotencyKey: c.req.header("Idempotency-Key")
+  });
+  return jsonData(c, data);
+});
+
+reportRoutes.post("/interview/sessions/:id/coaching/summary", async (c) => {
+  const user = getAuthUser(c);
+  const sessionId = parseUuidParam(c.req.param("id"), "id");
+  const body = await parseJsonBody(c, coachingSummaryBodySchema);
+  const data = await generateSessionCoachingSummary({
+    userId: user.id,
+    sessionId,
+    requestId: c.get("requestId"),
+    style: body.style,
+    forceRefresh: body.force_refresh,
+    idempotencyKey: c.req.header("Idempotency-Key")
+  });
+  return jsonData(c, data);
+});
+
+reportRoutes.post("/interview/sessions/:id/coaching/instructor", async (c) => {
+  const user = getAuthUser(c);
+  const sessionId = parseUuidParam(c.req.param("id"), "id");
+  const body = await parseJsonBody(c, coachingInstructorBodySchema);
+  const data = await generateTurnCoachingInstructor({
+    userId: user.id,
+    sessionId,
+    turnId: body.turn_id,
+    requestId: c.get("requestId"),
+    userQuestion: body.user_question,
+    forceRefresh: body.force_refresh,
+    idempotencyKey: c.req.header("Idempotency-Key")
+  });
+  return jsonData(c, data);
 });
 
 export default reportRoutes;

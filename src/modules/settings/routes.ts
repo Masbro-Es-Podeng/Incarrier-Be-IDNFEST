@@ -6,11 +6,12 @@ import { userSettings } from "../../db/schema/profile.js";
 import { getAuthUser, jsonData, parseJsonBody } from "../../lib/http.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { writeAuditLog } from "../../services/audit.js";
+import { supportedLocaleSchema } from "../identity/schemas.js";
 import type { AppEnv } from "../../types/app.js";
 
 const settingsPatchSchema = z
   .object({
-    locale: z.string().trim().min(2).max(20).optional(),
+    locale: supportedLocaleSchema.optional(),
     subtitle_enabled: z.boolean().optional(),
     voice_rate: z.number().int().min(50).max(200).optional(),
     voice_volume: z.number().int().min(0).max(100).optional(),
@@ -39,7 +40,7 @@ function formatSettings(row: typeof userSettings.$inferSelect | undefined) {
 }
 
 export const settingsRoutes = new Hono<AppEnv>();
-settingsRoutes.use("*", requireAuth);
+settingsRoutes.use("/settings", requireAuth);
 
 settingsRoutes.get("/settings", async (c) => {
   const user = getAuthUser(c);

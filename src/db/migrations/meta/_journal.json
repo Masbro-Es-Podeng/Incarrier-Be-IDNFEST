@@ -22,6 +22,27 @@
       "when": 1797774742619,
       "tag": "0002_striped_hammerhead",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798196189817,
+      "tag": "0003_personalized_learning_path",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798196194719,
+      "tag": "0004_drop_legacy_static_content",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798204777246,
+      "tag": "0005_bumpy_maggott",
+      "breakpoints": true
     }
   ]
 }

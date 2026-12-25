@@ -12,6 +12,7 @@ import {
   validateWithSchema
 } from "../../lib/http.js";
 import { requireAuth } from "../../middleware/auth.js";
+import { requireOnboardingComplete } from "../../middleware/guards.js";
 import { rateLimit } from "../../middleware/rate-limit.js";
 import type { AppEnv } from "../../types/app.js";
 import { z } from "zod";
@@ -22,9 +23,11 @@ import {
   editTranscriptSchema,
   evaluateSessionSchema,
   nextQuestionSchema,
+  realtimeAssessmentBodySchema,
   startSessionSchema,
   submitAttemptSchema
 } from "./schemas.js";
+import { requestProvisionalRealtimeCue } from "./realtime.js";
 import {
   addInterviewTurn,
   cancelInterviewSession,
@@ -56,11 +59,17 @@ const sessionStatusFilterSchema = z.enum([
 ]);
 
 export const interviewRoutes = new Hono<AppEnv>();
-interviewRoutes.use("*", requireAuth);
+interviewRoutes.use("*", requireAuth, requireOnboardingComplete);
 
 const evalRateLimit = rateLimit({
   bucket: "evaluation",
   limit: env.EVALUATION_RATE_LIMIT_MAX,
+  windowMs: env.RATE_LIMIT_WINDOW_MS
+});
+
+const realtimeRateLimit = rateLimit({
+  bucket: "realtime_assessment",
+  limit: Math.max(env.EVALUATION_RATE_LIMIT_MAX, 30),
   windowMs: env.RATE_LIMIT_WINDOW_MS
 });
 
@@ -152,9 +161,11 @@ interviewRoutes.post("/sessions/:id/resume", async (c) => {
 interviewRoutes.post("/sessions/:id/complete", async (c) => {
   const user = getAuthUser(c);
   const sessionId = parseUuidParam(c.req.param("id"), "id");
+  const idempotencyKey = getIdempotencyKey(c, false);
   const result = await completeInterviewSession(user.id, sessionId, {
     requestId: c.get("requestId"),
-    actorRole: user.role
+    actorRole: user.role,
+    idempotencyKey
   });
   return jsonData(c, result);
 });
@@ -184,6 +195,21 @@ interviewRoutes.post("/sessions/:id/turns", async (c) => {
   return jsonData(c, { turn }, 201);
 });
 
+interviewRoutes.post("/sessions/:id/turns/:turnId/realtime-assessment", realtimeRateLimit, async (c) => {
+  const user = getAuthUser(c);
+  const sessionId = parseUuidParam(c.req.param("id"), "id");
+  const turnId = parseUuidParam(c.req.param("turnId"), "turnId");
+  const body = await parseJsonBody(c, realtimeAssessmentBodySchema);
+  const cue = await requestProvisionalRealtimeCue({
+    userId: user.id,
+    sessionId,
+    turnId,
+    requestId: c.get("requestId"),
+    input: body
+  });
+  return jsonData(c, cue);
+});
+
 interviewRoutes.post("/sessions/:id/turns/:turnId/attempts", async (c) => {
   const user = getAuthUser(c);
   const sessionId = parseUuidParam(c.req.param("id"), "id");
@@ -207,11 +233,10 @@ interviewRoutes.post("/attempts/:attemptId/submit", evalRateLimit, async (c) => 
   const user = getAuthUser(c);
   const attemptId = parseUuidParam(c.req.param("attemptId"), "attemptId");
   const idempotencyKey = getIdempotencyKey(c, true) as string;
-  const body = (await parseOptionalJsonBody(c, submitAttemptSchema)) ?? {};
+  await parseOptionalJsonBody(c, submitAttemptSchema);
 
   const result = await submitAttemptForEvaluation(user.id, attemptId, {
     idempotencyKey,
-    allowFallback: body.allow_fallback_on_ai_error ?? false,
     requestId: c.get("requestId"),
     actorRole: user.role
   });
@@ -243,6 +268,7 @@ interviewRoutes.get("/attempts/:attemptId/evaluation", async (c) => {
 interviewRoutes.post("/sessions/:id/evaluate", evalRateLimit, async (c) => {
   const user = getAuthUser(c);
   const sessionId = parseUuidParam(c.req.param("id"), "id");
+  const idempotencyKey = getIdempotencyKey(c, false);
   const body = (await parseOptionalJsonBody(c, evaluateSessionSchema)) ?? {
     request_ai_report: true
   };
@@ -250,7 +276,8 @@ interviewRoutes.post("/sessions/:id/evaluate", evalRateLimit, async (c) => {
   const result = await requestSessionReportEvaluation(user.id, sessionId, {
     requestId: c.get("requestId"),
     actorRole: user.role,
-    requestAiReport: body.request_ai_report
+    requestAiReport: body.request_ai_report,
+    idempotencyKey
   });
 
   return jsonData(c, result);

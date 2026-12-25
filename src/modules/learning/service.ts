@@ -1,1215 +1,1199 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { db } from "../../db/client.js";
 import {
-  CONTENT_VERSION,
-  LEARNING_LESSONS,
-  LESSON_BY_KEY,
-  WORLDS,
-  WORLD_BY_KEY,
-  computeUnlockedLessonKeys,
-  getActivityByKey,
-  getFirstIncompleteLessonKey,
-  getNextLessonKey,
-  getWorldLessons,
-  isObjectiveActivity
-} from "../../content/learning/index.js";
-import type { LessonContent, WorldContent } from "../../content/learning/index.js";
-import { db, type DbClient } from "../../db/client.js";
+  interviewReports,
+  interviewSessions,
+  interviewTargets,
+  turnEvaluations
+} from "../../db/schema/interview.js";
 import {
-  learningActivityAttempts,
-  learningLessonRuns
+  learningPathModuleAttempts,
+  learningPaths,
+  type LearningPathModuleSnapshot,
+  type LearningPathSubmissionSnapshot,
+  type LearningPathTestItemSnapshot
 } from "../../db/schema/learning.js";
+import { sha256Hex } from "../../lib/crypto.js";
 import { AppError } from "../../lib/errors.js";
+import { roundTo } from "../../lib/math.js";
 import { recordActivity } from "../../services/activity.js";
-import { validateAndGradeResponse } from "./grading.js";
-import { sanitizeLesson, sanitizeWorld } from "./sanitize.js";
+import {
+  AiServiceError,
+  generateLearningPathWithAi,
+  gradeLearningPathTestWithAi,
+  mapBeExperienceLevelToAi,
+  mapBeLocaleToAiLanguage,
+  type AiLearningPathGradeResponse
+} from "../../services/ai-service.client.js";
+import { writeAuditLog } from "../../services/audit.js";
+import { checkIdempotency, saveIdempotencyRecord } from "../../services/idempotency.js";
+import type { GenerateLearningPathInput, SubmitModuleAttemptInput } from "./schemas.js";
 
-export type RunRow = typeof learningLessonRuns.$inferSelect;
-export type AttemptRow = typeof learningActivityAttempts.$inferSelect;
+export const MIN_EVALUATED_ANSWERS_FOR_LEARNING_PATH = 2;
+export const MIN_RECURRING_MISTAKE_OBSERVATIONS = 2;
+export const MAX_BASELINE_LEARNING_MODULES = 3;
+export const LEARNING_PATH_POLICY_VERSION = "lp-policy-v1";
 
-const TOTAL_ACTIVITIES = LEARNING_LESSONS.reduce(
-  (sum, lesson) => sum + lesson.activities.length,
-  0
-);
+const activeLearningPathGenerations = new Set<string>();
+const activeModuleAttemptSubmissions = new Set<string>();
 
-const SCORE_NOTE =
-  "Skor dihitung hanya dari aktivitas objektif (pilihan, urutan, dan analisis jawaban). Latihan mandiri dan refleksi tidak dinilai otomatis dan tidak diberi skor.";
+const CANONICAL_AI_DIMENSIONS = [
+  "situation",
+  "task",
+  "action",
+  "result",
+  "relevance",
+  "communication_clarity"
+] as const;
 
-/* ------------------------------------------------------------------ */
-/* Error helpers                                                       */
-/* ------------------------------------------------------------------ */
+type PathRow = typeof learningPaths.$inferSelect;
+type ModuleAttemptRow = typeof learningPathModuleAttempts.$inferSelect;
 
-function toIso(date: Date | null | undefined): string | null {
-  return date ? date.toISOString() : null;
-}
+export type SanitizedLearningPathTestItem = Omit<
+  LearningPathTestItemSnapshot,
+  "correct_option_id" | "explanation" | "expected_elements"
+>;
 
-function getLessonOrThrow(lessonKey: string): LessonContent {
-  const lesson = LESSON_BY_KEY.get(lessonKey);
-  if (!lesson) {
-    throw new AppError("LESSON_NOT_FOUND", 404, "Lesson tidak ditemukan.");
-  }
-  return lesson;
-}
+export type SanitizedLearningPathModule = Omit<LearningPathModuleSnapshot, "test_items"> & {
+  test_items: SanitizedLearningPathTestItem[];
+  status: "not_started" | "in_progress" | "passed";
+  attempt_count: number;
+  best_score_percentage: number | null;
+  latest_score_percentage: number | null;
+  latest_passed: boolean | null;
+  last_attempted_at: string | null;
+};
 
-function getPreviousLesson(lessonKey: string): LessonContent | null {
-  const index = LEARNING_LESSONS.findIndex((lesson) => lesson.key === lessonKey);
-  if (index <= 0) return null;
-  return LEARNING_LESSONS[index - 1] ?? null;
-}
-
-function lessonLockedError(lessonKey: string): AppError {
-  const previous = getPreviousLesson(lessonKey);
-  return new AppError(
-    "LESSON_LOCKED",
-    409,
-    "Lesson ini masih terkunci. Selesaikan lesson sebelumnya terlebih dahulu.",
-    {
-      details: {
-        lesson_key: lessonKey,
-        required_lesson_key: previous?.key ?? null,
-        required_lesson_title: previous?.title ?? null,
-        required_world_key: previous?.worldKey ?? null
-      }
-    }
-  );
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  const candidate = error as { code?: string; cause?: { code?: string } } | null;
-  return candidate?.code === "23505" || candidate?.cause?.code === "23505";
-}
-
-/* ------------------------------------------------------------------ */
-/* Serialization helpers                                               */
-/* ------------------------------------------------------------------ */
-
-export function serializeRun(run: RunRow, lesson?: LessonContent) {
-  const currentLessonVersion = lesson?.version ?? run.lessonVersion;
-  return {
-    id: run.id,
-    lesson_key: run.lessonKey,
-    world_key: run.worldKey,
-    status: run.status,
-    run_number: run.runNumber,
-    content_version: run.contentVersion,
-    lesson_version: run.lessonVersion,
-    current_content_version: CONTENT_VERSION,
-    current_lesson_version: currentLessonVersion,
-    content_updated:
-      run.lessonVersion !== currentLessonVersion || run.contentVersion !== CONTENT_VERSION,
-    last_activity_key: run.lastActivityKey,
-    is_repeat: run.runNumber > 1,
-    started_at: run.startedAt.toISOString(),
-    completed_at: toIso(run.completedAt),
-    created_at: run.createdAt.toISOString(),
-    updated_at: run.updatedAt.toISOString()
-  };
-}
-
-function attemptMeta(attempt: AttemptRow) {
-  return {
-    id: attempt.id,
-    activity_key: attempt.activityKey,
-    activity_type: attempt.activityType,
-    attempt_number: attempt.attemptNumber,
-    response: attempt.response,
-    is_correct: attempt.isCorrect,
-    score: attempt.score,
-    max_score: attempt.maxScore,
-    created_at: attempt.createdAt.toISOString()
-  };
+/**
+ * Redacts all server-side answer keys and hidden grading hints before sending test items to FE.
+ */
+export function sanitizeTestItemForClient(
+  item: LearningPathTestItemSnapshot
+): SanitizedLearningPathTestItem {
+  const {
+    correct_option_id: _secretKey,
+    explanation: _secretExp,
+    expected_elements: _secretElements,
+    ...publicFields
+  } = item;
+  return publicFields;
 }
 
 /**
- * Membangun ulang tampilan hasil sebuah attempt dari respons tersimpan.
- * Jika konten sudah berubah dan aktivitas tidak lagi cocok, skor tersimpan
- * tetap ditampilkan tanpa mengarang pembahasan baru.
+ * Defensive redaction ensuring no private answer keys or signing tokens leak in grading DTOs.
  */
-export function buildAttemptResult(
-  lesson: LessonContent | undefined,
-  attempt: AttemptRow
+export function sanitizeGradeResultForClient(
+  raw: Record<string, unknown>
 ): Record<string, unknown> {
-  const activity = lesson ? getActivityByKey(lesson, attempt.activityKey) : undefined;
-  if (activity) {
-    try {
-      const graded = validateAndGradeResponse(activity, attempt.response);
-      return {
-        ...graded.result,
-        is_correct: attempt.isCorrect,
-        score: attempt.score,
-        max_score: attempt.maxScore
-      };
-    } catch {
-      // fall through to the stored-attempt fallback below
-    }
-  }
-  return {
-    activity_key: attempt.activityKey,
-    activity_type: attempt.activityType,
-    scored: attempt.score !== null,
-    is_correct: attempt.isCorrect,
-    score: attempt.score,
-    max_score: attempt.maxScore,
-    unavailable_details: true,
-    note: "Rincian pembahasan tidak tersedia untuk versi materi ini. Skor dan jawabanmu tetap tersimpan."
-  };
+  const {
+    answer_key_token: _tok,
+    correct_option_id: _key,
+    expected_elements: _el,
+    ...safe
+  } = raw;
+  return safe;
 }
 
-export function attemptView(lesson: LessonContent | undefined, attempt: AttemptRow) {
-  return {
-    ...attemptMeta(attempt),
-    result: buildAttemptResult(lesson, attempt)
-  };
-}
-
-export function latestAttemptMap(attempts: AttemptRow[]): Map<string, AttemptRow> {
-  const sorted = [...attempts].sort(
-    (a, b) =>
-      a.createdAt.getTime() - b.createdAt.getTime() || a.attemptNumber - b.attemptNumber
-  );
-  const map = new Map<string, AttemptRow>();
-  for (const attempt of sorted) {
-    map.set(attempt.activityKey, attempt);
-  }
-  return map;
-}
-
-export function computeScoreSummary(attempts: AttemptRow[]) {
-  const latest = latestAttemptMap(attempts);
-  let earned = 0;
-  let max = 0;
-  let scoredActivities = 0;
-  let unscoredActivities = 0;
-  for (const attempt of latest.values()) {
-    if (attempt.score !== null && attempt.maxScore !== null) {
-      earned += attempt.score;
-      max += attempt.maxScore;
-      scoredActivities += 1;
-    } else {
-      unscoredActivities += 1;
-    }
-  }
-  return {
-    earned,
-    max,
-    percent: max > 0 ? Math.round((earned / max) * 100) : null,
-    scored_activities: scoredActivities,
-    unscored_activities: unscoredActivities
-  };
-}
-
-function attemptCountMap(attempts: AttemptRow[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const attempt of attempts) {
-    counts.set(attempt.activityKey, (counts.get(attempt.activityKey) ?? 0) + 1);
-  }
-  return counts;
-}
-
-function buildActivityStates(lesson: LessonContent, attempts: AttemptRow[]) {
-  const latest = latestAttemptMap(attempts);
-  const counts = attemptCountMap(attempts);
-  const states = lesson.activities.map((activity) => {
-    const latestAttempt = latest.get(activity.key);
-    return {
-      activity_key: activity.key,
-      activity_type: activity.type,
-      attempt_count: counts.get(activity.key) ?? 0,
-      latest_attempt: latestAttempt ? attemptView(lesson, latestAttempt) : null
-    };
-  });
-  const knownKeys = new Set(lesson.activities.map((activity) => activity.key));
-  const legacyStates = [...latest.values()]
-    .filter((attempt) => !knownKeys.has(attempt.activityKey))
-    .map((attempt) => ({
-      activity_key: attempt.activityKey,
-      activity_type: attempt.activityType,
-      attempt_count: counts.get(attempt.activityKey) ?? 0,
-      latest_attempt: attemptView(lesson, attempt)
-    }));
-  return { states, legacyStates };
-}
-
-function getRunProgress(lesson: LessonContent, attempts: AttemptRow[]) {
-  const attemptedKeys = new Set(attempts.map((attempt) => attempt.activityKey));
-  const pending = lesson.activities.find((activity) => !attemptedKeys.has(activity.key));
-  const completedActivities = lesson.activities.filter((activity) =>
-    attemptedKeys.has(activity.key)
-  ).length;
-  return {
-    completed_activities: completedActivities,
-    total_activities: lesson.activities.length,
-    ready_to_complete: pending === undefined,
-    next_activity_key: pending?.key ?? null
-  };
-}
-
-/* ------------------------------------------------------------------ */
-/* State computation                                                   */
-/* ------------------------------------------------------------------ */
-
-async function loadUserRuns(userId: string, client: DbClient = db): Promise<RunRow[]> {
-  return client
-    .select()
-    .from(learningLessonRuns)
-    .where(eq(learningLessonRuns.userId, userId))
-    .orderBy(desc(learningLessonRuns.updatedAt), desc(learningLessonRuns.createdAt));
-}
-
-export type LessonState = {
-  key: string;
-  world_key: string;
-  order: number;
-  title: string;
-  summary: string;
-  estimated_minutes: number;
-  activity_count: number;
-  unlocked: boolean;
-  completed: boolean;
-  in_progress: boolean;
-  status: "locked" | "available" | "in_progress" | "completed";
-  active_run_id: string | null;
-  active_run_number: number | null;
-  latest_completed_run_id: string | null;
-  completed_at: string | null;
-  last_activity_at: string | null;
-  runs_count: number;
-  content_updated: boolean;
-  requires_lesson_key: string | null;
-};
-
-function buildLessonStates(runs: RunRow[]) {
-  const completedKeys = new Set(
-    runs.filter((run) => run.status === "completed").map((run) => run.lessonKey)
-  );
-  const unlockedKeys = computeUnlockedLessonKeys(completedKeys);
-
-  const runsByLesson = new Map<string, RunRow[]>();
-  for (const run of runs) {
-    const list = runsByLesson.get(run.lessonKey) ?? [];
-    list.push(run);
-    runsByLesson.set(run.lessonKey, list);
+export function sanitizePathModulesForClient(
+  modules: LearningPathModuleSnapshot[],
+  attempts: ModuleAttemptRow[]
+): SanitizedLearningPathModule[] {
+  const attemptsByModule = new Map<string, ModuleAttemptRow[]>();
+  for (const att of attempts) {
+    const list = attemptsByModule.get(att.moduleId) ?? [];
+    list.push(att);
+    attemptsByModule.set(att.moduleId, list);
   }
 
-  const statesByLesson = new Map<string, LessonState>();
-  for (const lesson of LEARNING_LESSONS) {
-    const lessonRuns = runsByLesson.get(lesson.key) ?? [];
-    const activeRun = lessonRuns.find((run) => run.status === "in_progress");
-    const completedRuns = lessonRuns
-      .filter((run) => run.status === "completed")
-      .sort(
-        (a, b) =>
-          (b.completedAt?.getTime() ?? 0) - (a.completedAt?.getTime() ?? 0)
+  return [...modules]
+    .sort((a, b) => a.order - b.order)
+    .map((mod) => {
+      const modAttempts = (attemptsByModule.get(mod.module_id) ?? []).sort(
+        (a, b) => b.attemptNumber - a.attemptNumber
       );
-    const latestCompleted = completedRuns[0];
-    const completed = latestCompleted !== undefined;
-    const unlocked = unlockedKeys.has(lesson.key);
-    const status: LessonState["status"] = completed
-      ? "completed"
-      : activeRun
-        ? "in_progress"
-        : unlocked
-          ? "available"
-          : "locked";
-    const latestActivityAt = lessonRuns.reduce<Date | null>((latest, run) => {
-      if (!latest || run.updatedAt.getTime() > latest.getTime()) return run.updatedAt;
-      return latest;
-    }, null);
-    const contentUpdated = latestCompleted
-      ? latestCompleted.lessonVersion !== lesson.version ||
-        latestCompleted.contentVersion !== CONTENT_VERSION
-      : false;
-    const previous = unlocked ? null : getPreviousLesson(lesson.key);
+      const latest = modAttempts[0] ?? null;
+      const passedAny = modAttempts.some((a) => a.passed);
+      const bestScore =
+        modAttempts.length > 0
+          ? Math.max(...modAttempts.map((a) => a.scorePercentage))
+          : null;
 
-    statesByLesson.set(lesson.key, {
-      key: lesson.key,
-      world_key: lesson.worldKey,
-      order: lesson.order,
-      title: lesson.title,
-      summary: lesson.summary,
-      estimated_minutes: lesson.estimatedMinutes,
-      activity_count: lesson.activities.length,
-      unlocked,
-      completed,
-      in_progress: activeRun !== undefined,
-      status,
-      active_run_id: activeRun?.id ?? null,
-      active_run_number: activeRun?.runNumber ?? null,
-      latest_completed_run_id: latestCompleted?.id ?? null,
-      completed_at: toIso(latestCompleted?.completedAt),
-      last_activity_at: toIso(latestActivityAt),
-      runs_count: lessonRuns.length,
-      content_updated: contentUpdated,
-      requires_lesson_key: previous?.key ?? null
+      return {
+        module_id: mod.module_id,
+        order: mod.order,
+        title: mod.title,
+        target_dimension: mod.target_dimension,
+        priority: mod.priority,
+        objective: mod.objective,
+        estimated_minutes: mod.estimated_minutes,
+        pass_threshold_score: mod.pass_threshold_score,
+        practice_tips: mod.practice_tips,
+        test_items: mod.test_items.map(sanitizeTestItemForClient),
+        status: passedAny ? "passed" : modAttempts.length > 0 ? "in_progress" : "not_started",
+        attempt_count: modAttempts.length,
+        best_score_percentage: bestScore !== null ? roundTo(bestScore, 2) : null,
+        latest_score_percentage: latest ? roundTo(latest.scorePercentage, 2) : null,
+        latest_passed: latest ? latest.passed : null,
+        last_attempted_at: latest ? latest.createdAt.toISOString() : null
+      };
     });
+}
+
+function normalizeDimensionKey(rawKey: string): string | null {
+  const normalized = rawKey.trim().toLowerCase();
+  if (normalized === "clarity") return "communication_clarity";
+  if ((CANONICAL_AI_DIMENSIONS as readonly string[]).includes(normalized)) {
+    return normalized;
   }
-
-  return { statesByLesson, completedKeys };
+  return null;
 }
 
-type WorldState = ReturnType<typeof buildWorldState>;
-
-function buildWorldState(world: WorldContent, statesByLesson: Map<string, LessonState>) {
-  const lessons = getWorldLessons(world.key)
-    .map((lesson) => statesByLesson.get(lesson.key))
-    .filter((state): state is LessonState => state !== undefined);
-  const completedLessons = lessons.filter((lesson) => lesson.completed).length;
-  const unlocked = lessons.length > 0 && (lessons[0]?.unlocked ?? false);
-  const anyInProgress = lessons.some((lesson) => lesson.in_progress);
-  const status: "locked" | "available" | "in_progress" | "completed" =
-    completedLessons === lessons.length && lessons.length > 0
-      ? "completed"
-      : !unlocked
-        ? "locked"
-        : anyInProgress || completedLessons > 0
-          ? "in_progress"
-          : "available";
-  return {
-    ...sanitizeWorld(world),
-    total_lessons: lessons.length,
-    completed_lessons: completedLessons,
-    progress_percent:
-      lessons.length > 0 ? Math.round((completedLessons / lessons.length) * 100) : 0,
-    unlocked,
-    status,
-    lessons
-  };
-}
-
-function summarizeWorld(world: WorldState) {
-  const { lessons: _lessons, ...meta } = world;
-  return meta;
-}
-
-/* ------------------------------------------------------------------ */
-/* Continue & recent activity                                          */
-/* ------------------------------------------------------------------ */
-
-export type ContinueInfo = {
-  mode: "resume" | "start";
-  run_id: string | null;
-  lesson_key: string;
-  world_key: string;
-  lesson_title: string;
-  world_title: string;
-  completed_activities: number;
-  total_activities: number;
-  next_activity_key: string | null;
-  ready_to_complete: boolean;
-  updated_at: string | null;
+export type EvaluationEvidenceSummary = {
+  eligible: boolean;
+  status: "eligible" | "needs_interview_data";
+  min_evaluated_answers: number;
+  actual_evaluated_answers: number;
+  completed_sessions: number;
+  target_id: string | null;
+  latest_session_id: string | null;
+  latest_report_id: string | null;
+  source_evaluation_ids: string[];
+  target_role: string | null;
+  experience_level: string | null;
+  locale: string;
+  dimension_scores: Record<string, number>;
+  weak_dimensions: string[];
+  recurring_mistakes: string[];
+  reason: string | null;
 };
 
-export async function getContinueInfo(
-  userId: string,
-  runsInput?: RunRow[],
-  statesInput?: Map<string, LessonState>
-): Promise<ContinueInfo | null> {
-  const runs = runsInput ?? (await loadUserRuns(userId));
-  const activeRun = runs.find(
-    (run) => run.status === "in_progress" && LESSON_BY_KEY.has(run.lessonKey)
-  );
-
-  if (activeRun) {
-    const lesson = LESSON_BY_KEY.get(activeRun.lessonKey);
-    if (lesson) {
-      const attemptedRows = await db
-        .selectDistinct({ activityKey: learningActivityAttempts.activityKey })
-        .from(learningActivityAttempts)
-        .where(eq(learningActivityAttempts.runId, activeRun.id));
-      const attempted = new Set(attemptedRows.map((row) => row.activityKey));
-      const pending = lesson.activities.find((activity) => !attempted.has(activity.key));
-      const world = WORLD_BY_KEY.get(lesson.worldKey);
-      return {
-        mode: "resume",
-        run_id: activeRun.id,
-        lesson_key: lesson.key,
-        world_key: lesson.worldKey,
-        lesson_title: lesson.title,
-        world_title: world?.title ?? lesson.worldKey,
-        completed_activities: lesson.activities.filter((activity) =>
-          attempted.has(activity.key)
-        ).length,
-        total_activities: lesson.activities.length,
-        next_activity_key: pending?.key ?? null,
-        ready_to_complete: pending === undefined,
-        updated_at: activeRun.updatedAt.toISOString()
-      };
+/**
+ * Pure helper to compute recurring mistakes strictly from independent observations
+ * (each normalized mistake must appear in >= MIN_RECURRING_MISTAKE_OBSERVATIONS distinct valid turns).
+ */
+export function extractRecurringMistakes(
+  turnObservations: Array<{ weaknesses?: string[] | null; missingAspects?: string[] | null }>
+): string[] {
+  const counts = new Map<string, { label: string; count: number }>();
+  for (const obs of turnObservations) {
+    const seenInTurn = new Set<string>();
+    for (const raw of [...(obs.weaknesses ?? []), ...(obs.missingAspects ?? [])]) {
+      const cleaned = raw.trim();
+      if (cleaned.length < 4) continue;
+      const key = cleaned.toLowerCase();
+      if (seenInTurn.has(key)) continue;
+      seenInTurn.add(key);
+      const entry = counts.get(key) ?? { label: cleaned, count: 0 };
+      entry.count += 1;
+      counts.set(key, entry);
     }
   }
 
-  const statesByLesson = statesInput ?? buildLessonStates(runs).statesByLesson;
-  const nextLesson =
-    LEARNING_LESSONS.find((lesson) => !statesByLesson.get(lesson.key)?.completed) ?? null;
-  if (!nextLesson) return null;
-  const world = WORLD_BY_KEY.get(nextLesson.worldKey);
-  return {
-    mode: "start",
-    run_id: null,
-    lesson_key: nextLesson.key,
-    world_key: nextLesson.worldKey,
-    lesson_title: nextLesson.title,
-    world_title: world?.title ?? nextLesson.worldKey,
-    completed_activities: 0,
-    total_activities: nextLesson.activities.length,
-    next_activity_key: nextLesson.activities[0]?.key ?? null,
-    ready_to_complete: false,
-    updated_at: null
-  };
+  return Array.from(counts.values())
+    .filter((entry) => entry.count >= MIN_RECURRING_MISTAKE_OBSERVATIONS)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5)
+    .map((entry) => entry.label);
 }
 
-export async function getRecentLearningActivity(userId: string, limit = 5) {
-  const rows = await db
-    .select({
-      id: learningActivityAttempts.id,
-      runId: learningActivityAttempts.runId,
-      activityKey: learningActivityAttempts.activityKey,
-      activityType: learningActivityAttempts.activityType,
-      attemptNumber: learningActivityAttempts.attemptNumber,
-      isCorrect: learningActivityAttempts.isCorrect,
-      score: learningActivityAttempts.score,
-      maxScore: learningActivityAttempts.maxScore,
-      createdAt: learningActivityAttempts.createdAt,
-      lessonKey: learningLessonRuns.lessonKey,
-      worldKey: learningLessonRuns.worldKey,
-      runNumber: learningLessonRuns.runNumber
-    })
-    .from(learningActivityAttempts)
-    .innerJoin(
-      learningLessonRuns,
-      eq(learningActivityAttempts.runId, learningLessonRuns.id)
-    )
-    .where(eq(learningActivityAttempts.userId, userId))
-    .orderBy(desc(learningActivityAttempts.createdAt))
-    .limit(limit);
-
-  return rows.map((row) => {
-    const lesson = LESSON_BY_KEY.get(row.lessonKey);
-    const activity = lesson ? getActivityByKey(lesson, row.activityKey) : undefined;
-    const world = WORLD_BY_KEY.get(row.worldKey);
-    return {
-      run_id: row.runId,
-      lesson_key: row.lessonKey,
-      lesson_title: lesson?.title ?? row.lessonKey,
-      world_key: row.worldKey,
-      world_title: world?.title ?? row.worldKey,
-      activity_key: row.activityKey,
-      activity_type: row.activityType,
-      activity_instruction: activity?.instruction ?? null,
-      attempt_number: row.attemptNumber,
-      run_number: row.runNumber,
-      is_correct: row.isCorrect,
-      score: row.score,
-      max_score: row.maxScore,
-      created_at: row.createdAt.toISOString()
-    };
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* Path, world, lesson views                                           */
-/* ------------------------------------------------------------------ */
-
-export async function getLearningPath(userId: string) {
-  const runs = await loadUserRuns(userId);
-  const { statesByLesson, completedKeys } = buildLessonStates(runs);
-  const worlds = WORLDS.map((world) => buildWorldState(world, statesByLesson));
-  const lessons = LEARNING_LESSONS.map((lesson) => statesByLesson.get(lesson.key)!);
-  const completedLessons = lessons.filter((lesson) => lesson.completed).length;
-  const inProgressLessons = lessons.filter(
-    (lesson) => lesson.in_progress && !lesson.completed
-  ).length;
-  const completedWorlds = worlds.filter((world) => world.status === "completed").length;
-  const continueInfo = await getContinueInfo(userId, runs, statesByLesson);
-
-  return {
-    content_version: CONTENT_VERSION,
-    summary: {
-      total_worlds: WORLDS.length,
-      total_lessons: LEARNING_LESSONS.length,
-      total_activities: TOTAL_ACTIVITIES,
-      completed_lessons: completedLessons,
-      in_progress_lessons: inProgressLessons,
-      not_started_lessons: LEARNING_LESSONS.length - completedLessons - inProgressLessons,
-      completed_worlds: completedWorlds,
-      progress_percent:
-        LEARNING_LESSONS.length > 0
-          ? Math.round((completedLessons / LEARNING_LESSONS.length) * 100)
-          : 0,
-      next_lesson_key: getFirstIncompleteLessonKey(completedKeys)
-    },
-    continue: continueInfo,
-    worlds
-  };
-}
-
-export async function getWorldDetail(userId: string, worldKey: string) {
-  const world = WORLD_BY_KEY.get(worldKey);
-  if (!world) {
-    throw new AppError("WORLD_NOT_FOUND", 404, "Dunia belajar tidak ditemukan.");
-  }
-  const runs = await loadUserRuns(userId);
-  const { statesByLesson } = buildLessonStates(runs);
-  const worldState = buildWorldState(world, statesByLesson);
-  const { lessons, ...meta } = worldState;
-  return {
-    content_version: CONTENT_VERSION,
-    world: meta,
-    lessons
-  };
-}
-
-export async function getLessonDetail(userId: string, lessonKey: string) {
-  const lesson = getLessonOrThrow(lessonKey);
-  const runs = await loadUserRuns(userId);
-  const { statesByLesson } = buildLessonStates(runs);
-  const state = statesByLesson.get(lesson.key);
-  if (!state) {
-    throw new AppError("LESSON_NOT_FOUND", 404, "Lesson tidak ditemukan.");
-  }
-  if (!state.unlocked) {
-    throw lessonLockedError(lesson.key);
-  }
-  const world = WORLD_BY_KEY.get(lesson.worldKey);
-  return {
-    content_version: CONTENT_VERSION,
-    world: world ? sanitizeWorld(world) : null,
-    lesson: sanitizeLesson(lesson),
-    state
-  };
-}
-
-/* ------------------------------------------------------------------ */
-/* Runs                                                                */
-/* ------------------------------------------------------------------ */
-
-export async function getOwnedRunOrThrow(
+export async function evaluateUserLearningPathEligibility(
   userId: string,
-  runId: string,
-  client: DbClient = db
-): Promise<RunRow> {
-  const [run] = await client
-    .select()
-    .from(learningLessonRuns)
-    .where(and(eq(learningLessonRuns.id, runId), eq(learningLessonRuns.userId, userId)))
-    .limit(1);
-  if (!run) {
-    throw new AppError("RUN_NOT_FOUND", 404, "Sesi belajar tidak ditemukan.");
+  preferredSessionId?: string,
+  preferredTargetId?: string
+): Promise<EvaluationEvidenceSummary> {
+  const [targets, sessions, evaluations, reports] = await Promise.all([
+    db
+      .select()
+      .from(interviewTargets)
+      .where(eq(interviewTargets.userId, userId))
+      .orderBy(desc(interviewTargets.isDefault), desc(interviewTargets.createdAt)),
+    db
+      .select()
+      .from(interviewSessions)
+      .where(eq(interviewSessions.userId, userId))
+      .orderBy(desc(interviewSessions.createdAt)),
+    db
+      .select()
+      .from(turnEvaluations)
+      .where(eq(turnEvaluations.userId, userId))
+      .orderBy(desc(turnEvaluations.createdAt)),
+    db
+      .select()
+      .from(interviewReports)
+      .where(eq(interviewReports.userId, userId))
+      .orderBy(desc(interviewReports.createdAt))
+  ]);
+
+  if (preferredTargetId) {
+    const ownedTarget = targets.find((t) => t.id === preferredTargetId);
+    if (!ownedTarget) {
+      throw new AppError("TARGET_NOT_FOUND", 404, "Interview target was not found.");
+    }
   }
-  return run;
+
+  let preferredSession = null;
+  if (preferredSessionId) {
+    preferredSession = sessions.find((s) => s.id === preferredSessionId) ?? null;
+    if (!preferredSession) {
+      throw new AppError("SESSION_NOT_FOUND", 404, "Interview session was not found.");
+    }
+    if (
+      preferredTargetId &&
+      preferredSession.interviewTargetId &&
+      preferredSession.interviewTargetId !== preferredTargetId
+    ) {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        400,
+        "Selected session does not belong to the specified interview target."
+      );
+    }
+  }
+
+  const resolvedTargetId =
+    preferredTargetId ?? preferredSession?.interviewTargetId ?? null;
+
+  const targetSessions = resolvedTargetId
+    ? sessions.filter((s) => s.interviewTargetId === resolvedTargetId)
+    : sessions;
+
+  // Baseline ADR-004: only COMPLETED interview sessions qualify as valid evidence sources.
+  const completedSessions = targetSessions.filter((s) => s.status === "completed");
+  const completedSessionIds = new Set(completedSessions.map((s) => s.id));
+
+  // Only valid AI evaluations with SUFFICIENT evidence from completed sessions qualify.
+  const validAiEvaluations = evaluations.filter(
+    (ev) =>
+      ev.evaluatorSource === "ai_service" &&
+      ev.status === "SUFFICIENT" &&
+      completedSessionIds.has(ev.sessionId)
+  );
+
+  const scopedEvaluations = preferredSessionId
+    ? preferredSession?.status === "completed"
+      ? validAiEvaluations.filter((ev) => ev.sessionId === preferredSessionId)
+      : []
+    : validAiEvaluations;
+
+  // Count distinct evaluated turns with valid sufficient AI evaluations
+  const latestByTurn = new Map<string, (typeof scopedEvaluations)[number]>();
+  for (const ev of scopedEvaluations) {
+    if (!latestByTurn.has(ev.turnId)) {
+      latestByTurn.set(ev.turnId, ev);
+    }
+  }
+  const distinctTurnEvals = Array.from(latestByTurn.values());
+  const actualEvaluatedAnswers = distinctTurnEvals.length;
+  const sourceEvaluationIds = distinctTurnEvals.map((ev) => ev.id).sort();
+
+  const anchorSession =
+    (preferredSession && preferredSession.status === "completed" ? preferredSession : null) ??
+    completedSessions.find((s) => distinctTurnEvals.some((e) => e.sessionId === s.id)) ??
+    completedSessions[0] ??
+    null;
+
+  const effectiveTargetId =
+    resolvedTargetId ?? anchorSession?.interviewTargetId ?? targets[0]?.id ?? null;
+
+  const anchorReport = anchorSession
+    ? (reports.find((r) => r.sessionId === anchorSession.id && r.status === "completed") ?? null)
+    : null;
+
+  const dimBuckets: Record<string, { sum: number; count: number }> = {};
+
+  for (const ev of distinctTurnEvals) {
+    for (const [rawDim, res] of Object.entries(ev.dimensionResultsJson ?? {})) {
+      const dim = normalizeDimensionKey(rawDim);
+      if (!dim) continue;
+      if (typeof res?.level === "number" && Number.isFinite(res.level)) {
+        const maxScore = res.max_score > 0 ? res.max_score : 100;
+        const normalized = maxScore === 100 ? res.level : (res.level / maxScore) * 100;
+        const bucket = dimBuckets[dim] ?? { sum: 0, count: 0 };
+        bucket.sum += normalized;
+        bucket.count += 1;
+        dimBuckets[dim] = bucket;
+      }
+    }
+  }
+
+  if (anchorReport) {
+    for (const [rawDim, score] of Object.entries(anchorReport.dimensionScoresJson ?? {})) {
+      const dim = normalizeDimensionKey(rawDim);
+      if (dim && typeof score === "number" && Number.isFinite(score) && !dimBuckets[dim]) {
+        dimBuckets[dim] = { sum: score, count: 1 };
+      }
+    }
+  }
+
+  const dimensionScores: Record<string, number> = {};
+  for (const [dim, bucket] of Object.entries(dimBuckets)) {
+    dimensionScores[dim] = roundTo(bucket.sum / bucket.count, 2);
+  }
+
+  // Every focus dimension must come strictly from observed dimension evidence (max 3).
+  const weakDimensions = Object.entries(dimensionScores)
+    .sort((a, b) => a[1] - b[1])
+    .filter(([, score], idx) => score < 75 || idx < 2)
+    .slice(0, MAX_BASELINE_LEARNING_MODULES)
+    .map(([dim]) => dim);
+
+  // Recurring mistakes require >= 2 independent valid turn observations.
+  const recurringMistakes = extractRecurringMistakes(
+    distinctTurnEvals.map((ev) => ({
+      weaknesses: ev.weaknessesJson,
+      missingAspects: ev.missingAspectsJson
+    }))
+  );
+
+  const hasCompletedSession =
+    completedSessions.length >= 1 &&
+    (!preferredSession || preferredSession.status === "completed");
+
+  const eligible =
+    hasCompletedSession &&
+    actualEvaluatedAnswers >= MIN_EVALUATED_ANSWERS_FOR_LEARNING_PATH &&
+    anchorSession !== null &&
+    effectiveTargetId !== null;
+
+  const reason = eligible
+    ? null
+    : effectiveTargetId === null
+      ? "Tentukan Career Target terlebih dahulu sebelum menyusun Personalized Learning Path."
+      : !hasCompletedSession
+        ? "Selesaikan minimal satu sesi wawancara untuk target ini sebelum menyusun Personalized Learning Path."
+        : actualEvaluatedAnswers === 0
+          ? "Belum ada jawaban wawancara dengan bukti evaluasi yang memadai. Selesaikan sesi latihan terlebih dahulu."
+          : `Diperlukan minimal ${MIN_EVALUATED_ANSWERS_FOR_LEARNING_PATH} jawaban wawancara berbeda dengan evaluasi valid dan bukti memadai (saat ini ${actualEvaluatedAnswers}).`;
+
+  return {
+    eligible,
+    status: eligible ? "eligible" : "needs_interview_data",
+    min_evaluated_answers: MIN_EVALUATED_ANSWERS_FOR_LEARNING_PATH,
+    actual_evaluated_answers: actualEvaluatedAnswers,
+    completed_sessions: completedSessions.length,
+    target_id: effectiveTargetId,
+    latest_session_id: anchorSession?.id ?? null,
+    latest_report_id: anchorReport?.id ?? null,
+    source_evaluation_ids: sourceEvaluationIds,
+    target_role: anchorSession?.targetRole ?? null,
+    experience_level: anchorSession?.experienceLevel ?? null,
+    locale: anchorSession?.locale ?? "id-ID",
+    dimension_scores: dimensionScores,
+    weak_dimensions: weakDimensions,
+    recurring_mistakes: recurringMistakes,
+    reason
+  };
 }
 
-export async function startLessonRun(userId: string, lessonKey: string) {
-  const lesson = getLessonOrThrow(lessonKey);
-  const runs = await loadUserRuns(userId);
-  const { statesByLesson } = buildLessonStates(runs);
-  const state = statesByLesson.get(lesson.key);
-  if (!state?.unlocked) {
-    throw lessonLockedError(lesson.key);
+function formatLearningPath(path: PathRow, attempts: ModuleAttemptRow[]) {
+  const modules = sanitizePathModulesForClient(path.modulesSnapshotJson, attempts);
+  const passedModules = modules.filter((m) => m.status === "passed").length;
+  const totalModules = modules.length;
+
+  return {
+    id: path.id,
+    target_id: path.targetId,
+    ai_path_id: path.aiPathId,
+    status: path.status,
+    source_session_id: path.sourceSessionId,
+    source_report_id: path.sourceReportId,
+    target_role: path.targetRole,
+    experience_level: path.experienceLevel,
+    locale: path.locale,
+    summary: path.summary,
+    focus_dimensions: path.focusDimensionsJson,
+    estimated_total_minutes: path.estimatedTotalMinutes,
+    source: path.source,
+    evidence_summary: {
+      actual_evaluated_answers:
+        typeof path.evidenceSummaryJson?.actual_evaluated_answers === "number"
+          ? path.evidenceSummaryJson.actual_evaluated_answers
+          : null,
+      completed_sessions:
+        typeof path.evidenceSummaryJson?.completed_sessions === "number"
+          ? path.evidenceSummaryJson.completed_sessions
+          : null,
+      weak_dimensions: Array.isArray(path.evidenceSummaryJson?.weak_dimensions)
+        ? (path.evidenceSummaryJson.weak_dimensions as string[])
+        : path.focusDimensionsJson,
+      recurring_mistakes: Array.isArray(path.evidenceSummaryJson?.recurring_mistakes)
+        ? (path.evidenceSummaryJson.recurring_mistakes as string[])
+        : []
+    },
+    model_manifest_version: path.modelManifestVersion,
+    rubric_version: path.rubricVersion,
+    prompt_version: path.promptVersion,
+    progress: {
+      total_modules: totalModules,
+      passed_modules: passedModules,
+      completed_modules: passedModules,
+      total_attempts: attempts.length,
+      progress_percent: totalModules > 0 ? Math.round((passedModules / totalModules) * 100) : 0
+    },
+    modules,
+    created_at: path.createdAt.toISOString(),
+    updated_at: path.updatedAt.toISOString()
+  };
+}
+
+async function findActivePathWithAttempts(
+  userId: string,
+  options: { targetId?: string; pathId?: string } = {}
+) {
+  const conditions = [eq(learningPaths.userId, userId), eq(learningPaths.status, "active")];
+  if (options.pathId) {
+    conditions.push(eq(learningPaths.id, options.pathId));
+  } else if (options.targetId) {
+    conditions.push(eq(learningPaths.targetId, options.targetId));
   }
 
-  const attemptStart = async (): Promise<{ run: RunRow; resumed: boolean }> =>
-    db.transaction(async (tx) => {
-      const [existing] = await tx
+  const [activePath] = await db
+    .select()
+    .from(learningPaths)
+    .where(and(...conditions))
+    .orderBy(desc(learningPaths.createdAt))
+    .limit(1);
+
+  if (!activePath) {
+    return { activePath: null, attempts: [] as ModuleAttemptRow[] };
+  }
+
+  const attempts = await db
+    .select()
+    .from(learningPathModuleAttempts)
+    .where(
+      and(
+        eq(learningPathModuleAttempts.pathId, activePath.id),
+        eq(learningPathModuleAttempts.userId, userId)
+      )
+    )
+    .orderBy(desc(learningPathModuleAttempts.createdAt));
+
+  return { activePath, attempts };
+}
+
+export async function getPersonalizedLearningPath(userId: string, targetId?: string) {
+  const [eligibility, { activePath, attempts }] = await Promise.all([
+    evaluateUserLearningPathEligibility(userId, undefined, targetId),
+    findActivePathWithAttempts(userId, { targetId })
+  ]);
+
+  const formattedPath = activePath ? formatLearningPath(activePath, attempts) : null;
+
+  return {
+    status: formattedPath ? ("ready" as const) : eligibility.status,
+    eligible: eligibility.eligible,
+    eligibility: {
+      min_evaluated_answers: eligibility.min_evaluated_answers,
+      actual_evaluated_answers: eligibility.actual_evaluated_answers,
+      completed_sessions: eligibility.completed_sessions,
+      target_id: eligibility.target_id,
+      latest_session_id: eligibility.latest_session_id,
+      latest_report_id: eligibility.latest_report_id,
+      target_role: eligibility.target_role,
+      reason: eligibility.reason
+    },
+    path: formattedPath,
+    stats: formattedPath
+      ? {
+          has_active_path: true,
+          eligible_for_learning_path: eligibility.eligible,
+          total_modules: formattedPath.progress.total_modules,
+          passed_modules: formattedPath.progress.passed_modules,
+          total_attempts: formattedPath.progress.total_attempts,
+          progress_percent: formattedPath.progress.progress_percent
+        }
+      : {
+          has_active_path: false,
+          eligible_for_learning_path: eligibility.eligible,
+          total_modules: 0,
+          passed_modules: 0,
+          total_attempts: 0,
+          progress_percent: 0
+        }
+  };
+}
+
+export async function generatePersonalizedLearningPath(
+  userId: string,
+  input: GenerateLearningPathInput,
+  context: { requestId: string; actorRole: string; idempotencyKey: string | null }
+) {
+  let explicitIdemHash: string | null = null;
+  if (context.idempotencyKey) {
+    const idem = await checkIdempotency({
+      userId,
+      scope: "learning.generate_path",
+      idempotencyKey: context.idempotencyKey,
+      payload: input
+    });
+    explicitIdemHash = idem.requestHash;
+    if (idem.hit && idem.record.resourceId) {
+      const [existing] = await db
         .select()
-        .from(learningLessonRuns)
-        .where(
-          and(
-            eq(learningLessonRuns.userId, userId),
-            eq(learningLessonRuns.lessonKey, lesson.key),
-            eq(learningLessonRuns.status, "in_progress")
-          )
-        )
-        .orderBy(desc(learningLessonRuns.updatedAt))
+        .from(learningPaths)
+        .where(and(eq(learningPaths.id, idem.record.resourceId), eq(learningPaths.userId, userId)))
         .limit(1);
       if (existing) {
-        return { run: existing, resumed: true };
+        const attempts = await db
+          .select()
+          .from(learningPathModuleAttempts)
+          .where(
+            and(
+              eq(learningPathModuleAttempts.pathId, existing.id),
+              eq(learningPathModuleAttempts.userId, userId)
+            )
+          );
+        return {
+          status: 200 as const,
+          data: {
+            path: formatLearningPath(existing, attempts),
+            idempotent_replay: true
+          }
+        };
       }
+    }
+  }
 
-      const [maxRow] = await tx
-        .select({
-          maxRun: sql<number>`coalesce(max(${learningLessonRuns.runNumber}), 0)`
-        })
-        .from(learningLessonRuns)
+  const evidence = await evaluateUserLearningPathEligibility(
+    userId,
+    input.session_id,
+    input.target_id
+  );
+  if (!evidence.eligible || !evidence.target_role || !evidence.target_id) {
+    throw new AppError(
+      "LEARNING_PATH_INSUFFICIENT_EVIDENCE",
+      422,
+      evidence.reason ??
+        "Belum cukup bukti evaluasi wawancara untuk menyusun Personalized Learning Path.",
+      {
+        details: {
+          status: "needs_interview_data",
+          min_evaluated_answers: evidence.min_evaluated_answers,
+          actual_evaluated_answers: evidence.actual_evaluated_answers,
+          completed_sessions: evidence.completed_sessions
+        }
+      }
+    );
+  }
+  const targetId = evidence.target_id;
+  const effectiveMaxModules = Math.min(
+    MAX_BASELINE_LEARNING_MODULES,
+    input.max_modules,
+    Math.max(1, evidence.weak_dimensions.length)
+  );
+
+  // Deterministic generation fingerprint tied to user, target, source report, evaluation set & policy version.
+  const generationFingerprint = sha256Hex(
+    JSON.stringify({
+      user_id: userId,
+      target_id: targetId,
+      source_session_id: evidence.latest_session_id,
+      source_report_id: evidence.latest_report_id,
+      source_evaluation_ids: evidence.source_evaluation_ids,
+      policy_version: LEARNING_PATH_POLICY_VERSION,
+      max_modules: effectiveMaxModules,
+      questions_per_module: input.questions_per_module
+    })
+  );
+
+  // Page refresh / repeated request without new evaluation evidence returns existing active path instead of duplicating it.
+  const { activePath: existingActive, attempts: existingActiveAttempts } =
+    await findActivePathWithAttempts(userId, { targetId });
+  if (
+    existingActive &&
+    existingActive.evidenceSummaryJson?.generation_fingerprint === generationFingerprint
+  ) {
+    if (context.idempotencyKey && explicitIdemHash) {
+      await saveIdempotencyRecord({
+        userId,
+        scope: "learning.generate_path",
+        idempotencyKey: context.idempotencyKey,
+        requestHash: explicitIdemHash,
+        resourceType: "learning_path",
+        resourceId: existingActive.id,
+        responseStatus: 200
+      });
+    }
+    return {
+      status: 200 as const,
+      data: {
+        path: formatLearningPath(existingActive, existingActiveAttempts),
+        idempotent_replay: true
+      }
+    };
+  }
+
+  const lockKey = `${userId}:${targetId}`;
+  if (activeLearningPathGenerations.has(lockKey)) {
+    throw new AppError(
+      "LEARNING_PATH_GENERATION_IN_PROGRESS",
+      409,
+      "Learning path generation is already in progress for this career target.",
+      { retryable: true }
+    );
+  }
+
+  activeLearningPathGenerations.add(lockKey);
+  try {
+    const aiExperienceLevel = mapBeExperienceLevelToAi(evidence.experience_level);
+    const aiLanguage = mapBeLocaleToAiLanguage(evidence.locale);
+
+    let aiResponse;
+    try {
+      aiResponse = await generateLearningPathWithAi(
+        {
+          request_id: context.requestId,
+          user_id: userId,
+          target_role: evidence.target_role,
+          experience_level: aiExperienceLevel,
+          language: aiLanguage,
+          weak_dimensions: evidence.weak_dimensions,
+          dimension_scores: evidence.dimension_scores,
+          recurring_mistakes: evidence.recurring_mistakes,
+          max_modules: effectiveMaxModules,
+          questions_per_module: input.questions_per_module,
+          include_test_types: ["multiple_choice", "error_spotting", "star_scenario"],
+          redact_answer_keys: false
+        },
+        {
+          requestId: context.requestId,
+          idempotencyKey:
+            context.idempotencyKey ?? `lp-${userId}-${targetId}-${generationFingerprint.slice(0, 16)}`
+        }
+      );
+    } catch (error) {
+      const aiErr =
+        error instanceof AiServiceError
+          ? error
+          : new AiServiceError(
+              "AI_SERVICE_UNREACHABLE",
+              "AI learning path generation failed.",
+              503,
+              true
+            );
+      throw new AppError(aiErr.code, aiErr.statusCode ?? 503, aiErr.message, {
+        retryable: aiErr.retryable
+      });
+    }
+
+    const created = await db.transaction(async (tx) => {
+      // Serialize concurrent active-path transitions per (user_id, target_id)
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`lp:${userId}:${targetId}`}))`);
+
+      const [concurrentActive] = await tx
+        .select()
+        .from(learningPaths)
         .where(
           and(
-            eq(learningLessonRuns.userId, userId),
-            eq(learningLessonRuns.lessonKey, lesson.key)
+            eq(learningPaths.userId, userId),
+            eq(learningPaths.targetId, targetId),
+            eq(learningPaths.status, "active")
+          )
+        )
+        .limit(1);
+
+      if (
+        concurrentActive &&
+        concurrentActive.evidenceSummaryJson?.generation_fingerprint === generationFingerprint
+      ) {
+        return { row: concurrentActive, replayed: true };
+      }
+
+      const now = new Date();
+      await tx
+        .update(learningPaths)
+        .set({ status: "superseded", updatedAt: now })
+        .where(
+          and(
+            eq(learningPaths.userId, userId),
+            eq(learningPaths.targetId, targetId),
+            eq(learningPaths.status, "active")
           )
         );
-      const runNumber = Number(maxRow?.maxRun ?? 0) + 1;
-      const now = new Date();
-      const [created] = await tx
-        .insert(learningLessonRuns)
+
+      const [inserted] = await tx
+        .insert(learningPaths)
         .values({
           userId,
-          lessonKey: lesson.key,
-          worldKey: lesson.worldKey,
-          contentVersion: CONTENT_VERSION,
-          lessonVersion: lesson.version,
-          runNumber,
-          status: "in_progress",
-          lastActivityKey: null,
-          startedAt: now,
+          targetId,
+          sourceSessionId: evidence.latest_session_id,
+          sourceReportId: evidence.latest_report_id,
+          aiPathId: aiResponse.path_id,
+          status: "active",
+          targetRole: aiResponse.target_role,
+          experienceLevel: aiResponse.experience_level,
+          locale: evidence.locale,
+          summary: aiResponse.summary,
+          focusDimensionsJson: aiResponse.focus_dimensions,
+          estimatedTotalMinutes: aiResponse.estimated_total_minutes,
+          modulesSnapshotJson: aiResponse.modules,
+          answerKeyToken: aiResponse.answer_key_token ?? null,
+          evidenceSummaryJson: {
+            policy_version: LEARNING_PATH_POLICY_VERSION,
+            generation_fingerprint: generationFingerprint,
+            source_evaluation_ids: evidence.source_evaluation_ids,
+            actual_evaluated_answers: evidence.actual_evaluated_answers,
+            completed_sessions: evidence.completed_sessions,
+            dimension_scores: evidence.dimension_scores,
+            weak_dimensions: evidence.weak_dimensions,
+            recurring_mistakes: evidence.recurring_mistakes
+          },
+          source: aiResponse.source,
+          modelManifestVersion: aiResponse.metadata.model_manifest_version ?? null,
+          rubricVersion: aiResponse.metadata.rubric_version ?? null,
+          promptVersion: aiResponse.metadata.prompt_version ?? null,
+          idempotencyKey: context.idempotencyKey,
           createdAt: now,
           updatedAt: now
         })
         .returning();
+
+      if (!inserted) throw new Error("Failed to persist personalized learning path.");
+
+      if (context.idempotencyKey && explicitIdemHash) {
+        await saveIdempotencyRecord(
+          {
+            userId,
+            scope: "learning.generate_path",
+            idempotencyKey: context.idempotencyKey,
+            requestHash: explicitIdemHash,
+            resourceType: "learning_path",
+            resourceId: inserted.id,
+            responseStatus: 201
+          },
+          tx
+        );
+      }
+
+      await writeAuditLog(
+        {
+          actorUserId: userId,
+          actorRole: context.actorRole,
+          action: "learning.path_generated",
+          entityType: "learning_path",
+          entityId: inserted.id,
+          metadata: {
+            ai_path_id: inserted.aiPathId,
+            module_count: aiResponse.modules.length,
+            source_session_id: evidence.latest_session_id,
+            policy_version: LEARNING_PATH_POLICY_VERSION
+          },
+          requestId: context.requestId
+        },
+        tx
+      );
       await recordActivity(userId, tx);
-      return { run: created!, resumed: false };
+
+      return { row: inserted, replayed: false };
     });
 
-  let outcome: { run: RunRow; resumed: boolean };
-  try {
-    outcome = await attemptStart();
-  } catch (error) {
-    if (isUniqueViolation(error)) {
-      const [existing] = await db
-        .select()
-        .from(learningLessonRuns)
-        .where(
-          and(
-            eq(learningLessonRuns.userId, userId),
-            eq(learningLessonRuns.lessonKey, lesson.key),
-            eq(learningLessonRuns.status, "in_progress")
-          )
-        )
-        .orderBy(desc(learningLessonRuns.updatedAt))
-        .limit(1);
-      if (existing) {
-        outcome = { run: existing, resumed: true };
-      } else {
-        throw error;
+    return {
+      status: created.replayed ? (200 as const) : (201 as const),
+      data: {
+        path: formatLearningPath(created.row, []),
+        idempotent_replay: created.replayed
       }
-    } else {
-      throw error;
-    }
+    };
+  } finally {
+    activeLearningPathGenerations.delete(lockKey);
   }
-
-  return {
-    status: outcome.resumed ? (200 as const) : (201 as const),
-    resumed: outcome.resumed,
-    run: serializeRun(outcome.run, lesson)
-  };
 }
 
-export async function getRunDetail(userId: string, runId: string) {
-  const run = await getOwnedRunOrThrow(userId, runId);
-  const lesson = LESSON_BY_KEY.get(run.lessonKey);
-  if (!lesson) {
+export async function getLearningPathModuleDetail(
+  userId: string,
+  moduleId: string,
+  options: { targetId?: string; pathId?: string } = {}
+) {
+  const { activePath, attempts } = await findActivePathWithAttempts(userId, options);
+  if (!activePath) {
     throw new AppError(
-      "LESSON_NOT_FOUND",
+      "LEARNING_PATH_NOT_FOUND",
       404,
-      "Materi lesson untuk sesi belajar ini tidak ditemukan pada versi konten saat ini."
+      "Belum ada Personalized Learning Path aktif untuk pengguna ini."
     );
   }
-  const attempts = await db
-    .select()
-    .from(learningActivityAttempts)
-    .where(eq(learningActivityAttempts.runId, run.id))
-    .orderBy(learningActivityAttempts.createdAt, learningActivityAttempts.attemptNumber);
-  const { states, legacyStates } = buildActivityStates(lesson, attempts);
-  const world = WORLD_BY_KEY.get(lesson.worldKey);
-  return {
-    run: serializeRun(run, lesson),
-    world: world ? sanitizeWorld(world) : null,
-    lesson: sanitizeLesson(lesson),
-    activity_states: states,
-    legacy_activity_states: legacyStates,
-    progress: getRunProgress(lesson, attempts),
-    score: computeScoreSummary(attempts)
-  };
-}
 
-async function loadAttemptsForRun(runId: string, client: DbClient = db) {
-  return client
-    .select()
-    .from(learningActivityAttempts)
-    .where(eq(learningActivityAttempts.runId, runId))
-    .orderBy(learningActivityAttempts.createdAt, learningActivityAttempts.attemptNumber);
-}
-
-export async function submitActivityAttempt(
-  userId: string,
-  runId: string,
-  activityKey: string,
-  rawResponse: Record<string, unknown>,
-  idempotencyKey: string | null
-) {
-  type TxOutcome = {
-    replay: boolean;
-    attempt: AttemptRow;
-    run: RunRow;
-    lesson: LessonContent;
-    gradedResult?: Record<string, unknown>;
-  };
-
-  const runSubmit = async (): Promise<TxOutcome> =>
-    db.transaction(async (tx) => {
-      const [run] = await tx
-        .select()
-        .from(learningLessonRuns)
-        .where(and(eq(learningLessonRuns.id, runId), eq(learningLessonRuns.userId, userId)))
-        .for("update");
-      if (!run) {
-        throw new AppError("RUN_NOT_FOUND", 404, "Sesi belajar tidak ditemukan.");
-      }
-      if (run.status === "completed") {
-        throw new AppError(
-          "RUN_COMPLETED",
-          409,
-          "Sesi belajar ini sudah selesai. Mulai ulang lesson untuk mencoba lagi."
-        );
-      }
-      const lesson = LESSON_BY_KEY.get(run.lessonKey);
-      if (!lesson) {
-        throw new AppError(
-          "LESSON_NOT_FOUND",
-          404,
-          "Materi lesson untuk sesi belajar ini tidak ditemukan."
-        );
-      }
-      const activity = getActivityByKey(lesson, activityKey);
-      if (!activity) {
-        throw new AppError(
-          "ACTIVITY_NOT_FOUND",
-          404,
-          "Aktivitas tidak ditemukan pada lesson ini."
-        );
-      }
-
-      if (idempotencyKey) {
-        const [existing] = await tx
-          .select()
-          .from(learningActivityAttempts)
-          .where(
-            and(
-              eq(learningActivityAttempts.runId, runId),
-              eq(learningActivityAttempts.activityKey, activityKey),
-              eq(learningActivityAttempts.idempotencyKey, idempotencyKey)
-            )
-          )
-          .limit(1);
-        if (existing) {
-          return { replay: true, attempt: existing, run, lesson };
-        }
-      }
-
-      const graded = validateAndGradeResponse(activity, rawResponse);
-
-      const [maxRow] = await tx
-        .select({
-          maxNumber: sql<number>`coalesce(max(${learningActivityAttempts.attemptNumber}), 0)`
-        })
-        .from(learningActivityAttempts)
-        .where(
-          and(
-            eq(learningActivityAttempts.runId, runId),
-            eq(learningActivityAttempts.activityKey, activityKey)
-          )
-        );
-      const attemptNumber = Number(maxRow?.maxNumber ?? 0) + 1;
-      const now = new Date();
-      const [created] = await tx
-        .insert(learningActivityAttempts)
-        .values({
-          runId,
-          userId,
-          activityKey,
-          activityType: activity.type,
-          attemptNumber,
-          response: graded.response,
-          isCorrect: graded.isCorrect,
-          score: graded.score,
-          maxScore: graded.maxScore,
-          idempotencyKey: idempotencyKey ?? null,
-          createdAt: now
-        })
-        .returning();
-      const [updatedRun] = await tx
-        .update(learningLessonRuns)
-        .set({ lastActivityKey: activityKey, updatedAt: now })
-        .where(eq(learningLessonRuns.id, runId))
-        .returning();
-      await recordActivity(userId, tx);
-      return {
-        replay: false,
-        attempt: created!,
-        run: updatedRun ?? run,
-        lesson,
-        gradedResult: graded.result
-      };
-    });
-
-  let outcome: TxOutcome;
-  try {
-    outcome = await runSubmit();
-  } catch (error) {
-    if (idempotencyKey && isUniqueViolation(error)) {
-      const [existing] = await db
-        .select()
-        .from(learningActivityAttempts)
-        .where(
-          and(
-            eq(learningActivityAttempts.runId, runId),
-            eq(learningActivityAttempts.activityKey, activityKey),
-            eq(learningActivityAttempts.idempotencyKey, idempotencyKey)
-          )
-        )
-        .limit(1);
-      if (existing) {
-        const [run] = await db
-          .select()
-          .from(learningLessonRuns)
-          .where(and(eq(learningLessonRuns.id, runId), eq(learningLessonRuns.userId, userId)))
-          .limit(1);
-        const lesson = LESSON_BY_KEY.get(run?.lessonKey ?? "");
-        if (run && lesson) {
-          outcome = { replay: true, attempt: existing, run, lesson };
-        } else {
-          throw error;
-        }
-      } else {
-        throw error;
-      }
-    } else {
-      throw error;
-    }
+  const sanitizedModules = sanitizePathModulesForClient(activePath.modulesSnapshotJson, attempts);
+  const foundModule = sanitizedModules.find((m) => m.module_id === moduleId);
+  if (!foundModule) {
+    throw new AppError("LEARNING_MODULE_NOT_FOUND", 404, "Learning module was not found.");
   }
 
-  const allAttempts = await loadAttemptsForRun(runId);
-  const attempt = outcome.attempt;
-  const result =
-    outcome.gradedResult ??
-    buildAttemptResult(outcome.lesson, attempt);
-
-  return {
-    status: outcome.replay ? (200 as const) : (201 as const),
-    replay: outcome.replay,
-    attempt: {
-      ...attemptMeta(attempt),
-      result: {
-        ...result,
-        is_correct: attempt.isCorrect,
-        score: attempt.score,
-        max_score: attempt.maxScore
-      }
-    },
-    run: serializeRun(outcome.run, outcome.lesson),
-    progress: getRunProgress(outcome.lesson, allAttempts),
-    score: computeScoreSummary(allAttempts)
-  };
-}
-
-export async function completeLessonRun(userId: string, runId: string) {
-  const outcome = await db.transaction(async (tx) => {
-    const [run] = await tx
-      .select()
-      .from(learningLessonRuns)
-      .where(and(eq(learningLessonRuns.id, runId), eq(learningLessonRuns.userId, userId)))
-      .for("update");
-    if (!run) {
-      throw new AppError("RUN_NOT_FOUND", 404, "Sesi belajar tidak ditemukan.");
-    }
-    if (run.status === "completed") {
-      return { run, alreadyCompleted: true };
-    }
-    const lesson = LESSON_BY_KEY.get(run.lessonKey);
-    if (!lesson) {
-      throw new AppError(
-        "LESSON_NOT_FOUND",
-        404,
-        "Materi lesson untuk sesi belajar ini tidak ditemukan."
-      );
-    }
-    const attempts = await loadAttemptsForRun(run.id, tx);
-    const attempted = new Set(attempts.map((attempt) => attempt.activityKey));
-    const missing = lesson.activities
-      .filter((activity) => activity.required && !attempted.has(activity.key))
-      .map((activity) => activity.key);
-    if (missing.length > 0) {
-      throw new AppError(
-        "ACTIVITIES_INCOMPLETE",
-        409,
-        "Selesaikan semua aktivitas lesson sebelum menandai lesson selesai.",
-        { details: { missing_activity_keys: missing } }
-      );
-    }
-    const now = new Date();
-    const [updated] = await tx
-      .update(learningLessonRuns)
-      .set({ status: "completed", completedAt: now, updatedAt: now })
-      .where(eq(learningLessonRuns.id, run.id))
-      .returning();
-    await recordActivity(userId, tx);
-    return { run: updated ?? run, alreadyCompleted: false };
-  });
-
-  const result = await buildRunResult(outcome.run, LESSON_BY_KEY.get(outcome.run.lessonKey));
-  return {
-    already_completed: outcome.alreadyCompleted,
-    run: serializeRun(outcome.run, LESSON_BY_KEY.get(outcome.run.lessonKey)),
-    result
-  };
-}
-
-/* ------------------------------------------------------------------ */
-/* Results & history                                                   */
-/* ------------------------------------------------------------------ */
-
-export async function buildRunResult(
-  run: RunRow,
-  lesson: LessonContent | undefined
-) {
-  const attempts = await loadAttemptsForRun(run.id);
-  const latest = latestAttemptMap(attempts);
-  const counts = attemptCountMap(attempts);
-  const world = WORLD_BY_KEY.get(run.worldKey);
-
-  const activityEntries = lesson
-    ? lesson.activities.map((activity) => {
-        const latestAttempt = latest.get(activity.key);
-        return {
-          activity_key: activity.key,
-          activity_type: activity.type,
-          instruction: activity.instruction,
-          is_objective: isObjectiveActivity(activity.type),
-          attempt_count: counts.get(activity.key) ?? 0,
-          latest_attempt: latestAttempt ? attemptView(lesson, latestAttempt) : null
-        };
-      })
-    : [];
-
-  const knownKeys = new Set(lesson?.activities.map((activity) => activity.key) ?? []);
-  const legacyEntries = [...latest.values()]
-    .filter((attempt) => !knownKeys.has(attempt.activityKey))
-    .map((attempt) => ({
-      activity_key: attempt.activityKey,
-      activity_type: attempt.activityType,
-      instruction: null,
-      is_objective: attempt.score !== null,
-      attempt_count: counts.get(attempt.activityKey) ?? 0,
-      latest_attempt: attemptView(lesson, attempt)
+  const moduleAttempts = attempts
+    .filter((a) => a.moduleId === moduleId)
+    .sort((a, b) => b.attemptNumber - a.attemptNumber)
+    .map((a) => ({
+      id: a.id,
+      attempt_number: a.attemptNumber,
+      earned_points: a.earnedPoints,
+      max_points: a.maxPoints,
+      score_percentage: a.scorePercentage,
+      passed: a.passed,
+      result: sanitizeGradeResultForClient(a.resultJson),
+      created_at: a.createdAt.toISOString()
     }));
 
-  const allEntries = [...activityEntries, ...legacyEntries];
-  const attemptedActivities = allEntries.filter(
-    (entry) => entry.latest_attempt !== null
-  ).length;
-  const objectiveTotal = lesson
-    ? lesson.activities.filter((activity) => isObjectiveActivity(activity.type)).length
-    : 0;
-  const objectiveAttempted = lesson
-    ? lesson.activities.filter(
-        (activity) => isObjectiveActivity(activity.type) && latest.has(activity.key)
-      ).length
-    : 0;
-  const totalActivities = lesson ? lesson.activities.length : allEntries.length;
-  const nextLessonKey = lesson ? getNextLessonKey(lesson.key) : null;
-  const nextLesson = nextLessonKey ? LEARNING_LESSONS.find((item) => item.key === nextLessonKey) : null;
-
   return {
-    lesson_key: run.lessonKey,
-    world_key: run.worldKey,
-    lesson_title: lesson?.title ?? run.lessonKey,
-    world_title: world?.title ?? run.worldKey,
-    run: serializeRun(run, lesson),
-    run_id: run.id,
-    run_number: run.runNumber,
-    status: run.status,
-    completed_at: toIso(run.completedAt),
-    content_version: run.contentVersion,
-    lesson_version: run.lessonVersion,
-    current_content_version: CONTENT_VERSION,
-    current_lesson_version: lesson?.version ?? run.lessonVersion,
-    content_updated: lesson
-      ? run.lessonVersion !== lesson.version || run.contentVersion !== CONTENT_VERSION
-      : false,
-    next_lesson_key: run.status === "completed" ? nextLessonKey : null,
-    next_lesson_title: run.status === "completed" ? (nextLesson?.title ?? null) : null,
-    next_world_key: run.status === "completed" ? (nextLesson?.worldKey ?? null) : null,
-    is_last_lesson: nextLessonKey === null,
-    score: computeScoreSummary(attempts),
-    score_note: SCORE_NOTE,
-    activity_summary: {
-      total: totalActivities,
-      attempted: attemptedActivities,
-      objective_total: objectiveTotal,
-      objective_attempted: objectiveAttempted,
-      subjective_total: Math.max(0, totalActivities - objectiveTotal),
-      subjective_attempted: Math.max(0, attemptedActivities - objectiveAttempted)
-    },
-    activities: allEntries
+    path_id: activePath.id,
+    target_role: activePath.targetRole,
+    locale: activePath.locale,
+    module: foundModule,
+    attempts: moduleAttempts
   };
 }
 
-export async function getRunResult(userId: string, runId: string) {
-  const run = await getOwnedRunOrThrow(userId, runId);
-  if (run.status !== "completed") {
-    throw new AppError(
-      "RUN_NOT_COMPLETED",
-      409,
-      "Selesaikan lesson terlebih dahulu untuk melihat hasilnya."
-    );
-  }
-  return buildRunResult(run, LESSON_BY_KEY.get(run.lessonKey));
-}
-
-export async function getLessonResult(
+export async function submitModuleTestAttempt(
   userId: string,
-  lessonKey: string,
-  runId?: string
-) {
-  getLessonOrThrow(lessonKey);
-  if (runId) {
-    const [run] = await db
-      .select()
-      .from(learningLessonRuns)
-      .where(
-        and(
-          eq(learningLessonRuns.id, runId),
-          eq(learningLessonRuns.userId, userId),
-          eq(learningLessonRuns.lessonKey, lessonKey)
-        )
-      )
-      .limit(1);
-    if (!run) {
-      throw new AppError("RUN_NOT_FOUND", 404, "Sesi belajar tidak ditemukan.");
-    }
-    if (run.status !== "completed") {
-      throw new AppError(
-        "RUN_NOT_COMPLETED",
-        409,
-        "Selesaikan lesson terlebih dahulu untuk melihat hasilnya."
-      );
-    }
-    return buildRunResult(run, LESSON_BY_KEY.get(run.lessonKey));
+  moduleId: string,
+  input: SubmitModuleAttemptInput,
+  context: {
+    requestId: string;
+    actorRole: string;
+    idempotencyKey: string | null;
+    targetId?: string;
+    pathId?: string;
   }
-  const [run] = await db
-    .select()
-    .from(learningLessonRuns)
-    .where(
-      and(
-        eq(learningLessonRuns.userId, userId),
-        eq(learningLessonRuns.lessonKey, lessonKey),
-        eq(learningLessonRuns.status, "completed")
-      )
-    )
-    .orderBy(desc(learningLessonRuns.completedAt), desc(learningLessonRuns.runNumber))
-    .limit(1);
-  if (!run) {
+) {
+  // Always validate ownership of the learning path BEFORE checking idempotency keys.
+  const { activePath } = await findActivePathWithAttempts(userId, {
+    targetId: context.targetId,
+    pathId: context.pathId
+  });
+  if (!activePath) {
     throw new AppError(
-      "LESSON_RESULT_NOT_FOUND",
+      "LEARNING_PATH_NOT_FOUND",
       404,
-      "Lesson ini belum memiliki hasil. Selesaikan lesson terlebih dahulu."
+      "Belum ada Personalized Learning Path aktif untuk pengguna ini."
     );
   }
-  return buildRunResult(run, LESSON_BY_KEY.get(run.lessonKey));
+
+  const targetModule = activePath.modulesSnapshotJson.find((m) => m.module_id === moduleId);
+  if (!targetModule) {
+    throw new AppError("LEARNING_MODULE_NOT_FOUND", 404, "Learning module was not found.");
+  }
+
+  const idemScope = `learning.module_attempt.${activePath.id}.${moduleId}`;
+  let requestHash: string | null = null;
+  if (context.idempotencyKey) {
+    const idem = await checkIdempotency({
+      userId,
+      scope: idemScope,
+      idempotencyKey: context.idempotencyKey,
+      payload: input
+    });
+    requestHash = idem.requestHash;
+    if (idem.hit && idem.record.resourceId) {
+      const [existing] = await db
+        .select()
+        .from(learningPathModuleAttempts)
+        .where(
+          and(
+            eq(learningPathModuleAttempts.id, idem.record.resourceId),
+            eq(learningPathModuleAttempts.userId, userId)
+          )
+        )
+        .limit(1);
+      if (existing) {
+        return {
+          status: 200 as const,
+          data: {
+            attempt_id: existing.id,
+            attempt_number: existing.attemptNumber,
+            result: sanitizeGradeResultForClient(existing.resultJson),
+            idempotent_replay: true
+          }
+        };
+      }
+    }
+  }
+
+  const inFlightKey = context.idempotencyKey
+    ? `${userId}:idem:${context.idempotencyKey}`
+    : `${userId}:${activePath.id}:${moduleId}:${context.requestId}`;
+  if (context.idempotencyKey && activeModuleAttemptSubmissions.has(inFlightKey)) {
+    throw new AppError(
+      "SUBMISSION_IN_PROGRESS",
+      409,
+      "A submission with this Idempotency-Key is already in progress.",
+      { retryable: true }
+    );
+  }
+
+  activeModuleAttemptSubmissions.add(inFlightKey);
+  try {
+    const normalizedSubmissions: LearningPathSubmissionSnapshot[] = input.submissions.map((s) => ({
+      item_id: s.item_id,
+      selected_option_id: s.selected_option_id ?? null,
+      answer_text: s.answer_text ?? null,
+      time_spent_seconds: s.time_spent_seconds ?? null
+    }));
+
+    let gradeResult: AiLearningPathGradeResponse;
+    try {
+      gradeResult = await gradeLearningPathTestWithAi(
+        {
+          request_id: context.requestId,
+          path_id: activePath.aiPathId,
+          module_id: targetModule.module_id,
+          pass_threshold_score: targetModule.pass_threshold_score,
+          language: mapBeLocaleToAiLanguage(activePath.locale),
+          answer_key_token: activePath.answerKeyToken,
+          items: targetModule.test_items,
+          submissions: normalizedSubmissions
+        },
+        {
+          requestId: context.requestId,
+          idempotencyKey:
+            context.idempotencyKey ?? `grade-${activePath.id}-${moduleId}-${context.requestId}`
+        }
+      );
+    } catch (error) {
+      const aiErr =
+        error instanceof AiServiceError
+          ? error
+          : new AiServiceError(
+              "AI_SERVICE_UNREACHABLE",
+              "AI learning path test grading failed.",
+              503,
+              true
+            );
+      throw new AppError(aiErr.code, aiErr.statusCode ?? 503, aiErr.message, {
+        retryable: aiErr.retryable
+      });
+    }
+
+    const saved = await db.transaction(async (tx) => {
+      // Serialize concurrent attempts on the same (pathId, moduleId) to keep attempt_number deterministic
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`lp-att:${activePath.id}:${moduleId}`}))`
+      );
+
+      if (context.idempotencyKey) {
+        const recheck = await checkIdempotency(
+          {
+            userId,
+            scope: idemScope,
+            idempotencyKey: context.idempotencyKey,
+            payload: input
+          },
+          tx
+        );
+        if (recheck.hit && recheck.record.resourceId) {
+          const [existing] = await tx
+            .select()
+            .from(learningPathModuleAttempts)
+            .where(
+              and(
+                eq(learningPathModuleAttempts.id, recheck.record.resourceId),
+                eq(learningPathModuleAttempts.userId, userId)
+              )
+            )
+            .limit(1);
+          if (existing) {
+            return { row: existing, replayed: true };
+          }
+        }
+      }
+
+      const existingAttempts = await tx
+        .select({ attemptNumber: learningPathModuleAttempts.attemptNumber })
+        .from(learningPathModuleAttempts)
+        .where(
+          and(
+            eq(learningPathModuleAttempts.pathId, activePath.id),
+            eq(learningPathModuleAttempts.moduleId, moduleId)
+          )
+        );
+
+      const nextNumber =
+        existingAttempts.reduce((max, row) => Math.max(max, row.attemptNumber), 0) + 1;
+
+      const [inserted] = await tx
+        .insert(learningPathModuleAttempts)
+        .values({
+          pathId: activePath.id,
+          userId,
+          moduleId,
+          attemptNumber: nextNumber,
+          submissionsJson: normalizedSubmissions,
+          resultJson: gradeResult as unknown as Record<string, unknown>,
+          earnedPoints: gradeResult.earned_points,
+          maxPoints: gradeResult.max_points,
+          scorePercentage: gradeResult.score_percentage,
+          passed: gradeResult.passed,
+          idempotencyKey: context.idempotencyKey
+        })
+        .returning();
+
+      if (!inserted) throw new Error("Failed to persist module attempt.");
+
+      if (context.idempotencyKey && requestHash) {
+        await saveIdempotencyRecord(
+          {
+            userId,
+            scope: idemScope,
+            idempotencyKey: context.idempotencyKey,
+            requestHash,
+            resourceType: "learning_path_module_attempt",
+            resourceId: inserted.id,
+            responseStatus: 201
+          },
+          tx
+        );
+      }
+
+      await writeAuditLog(
+        {
+          actorUserId: userId,
+          actorRole: context.actorRole,
+          action: "learning.module_attempt_graded",
+          entityType: "learning_path_module_attempt",
+          entityId: inserted.id,
+          metadata: {
+            path_id: activePath.id,
+            module_id: moduleId,
+            score_percentage: gradeResult.score_percentage,
+            passed: gradeResult.passed
+          },
+          requestId: context.requestId
+        },
+        tx
+      );
+      await recordActivity(userId, tx);
+
+      return { row: inserted, replayed: false };
+    });
+
+    return {
+      status: saved.replayed ? (200 as const) : (201 as const),
+      data: {
+        attempt_id: saved.row.id,
+        attempt_number: saved.row.attemptNumber,
+        result: sanitizeGradeResultForClient(
+          (saved.replayed ? saved.row.resultJson : gradeResult) as unknown as Record<string, unknown>
+        ),
+        idempotent_replay: saved.replayed
+      }
+    };
+  } finally {
+    activeModuleAttemptSubmissions.delete(inFlightKey);
+  }
 }
 
 export async function getLearningHistory(userId: string) {
-  const runs = await db
+  const paths = await db
     .select()
-    .from(learningLessonRuns)
-    .where(eq(learningLessonRuns.userId, userId))
-    .orderBy(desc(learningLessonRuns.updatedAt), desc(learningLessonRuns.createdAt))
-    .limit(100);
+    .from(learningPaths)
+    .where(eq(learningPaths.userId, userId))
+    .orderBy(desc(learningPaths.createdAt))
+    .limit(20);
 
-  const runIds = runs.map((run) => run.id);
+  const pathIds = paths.map((p) => p.id);
   const attempts =
-    runIds.length > 0
+    pathIds.length > 0
       ? await db
           .select()
-          .from(learningActivityAttempts)
-          .where(inArray(learningActivityAttempts.runId, runIds))
+          .from(learningPathModuleAttempts)
+          .where(
+            and(
+              eq(learningPathModuleAttempts.userId, userId),
+              inArray(learningPathModuleAttempts.pathId, pathIds)
+            )
+          )
+          .orderBy(desc(learningPathModuleAttempts.createdAt))
+          .limit(50)
       : [];
 
-  const attemptsByRun = new Map<string, AttemptRow[]>();
-  for (const attempt of attempts) {
-    const list = attemptsByRun.get(attempt.runId) ?? [];
-    list.push(attempt);
-    attemptsByRun.set(attempt.runId, list);
+  const titleByPathModule = new Map<string, string>();
+  for (const p of paths) {
+    for (const m of p.modulesSnapshotJson) {
+      titleByPathModule.set(`${p.id}:${m.module_id}`, m.title);
+    }
   }
 
-  const items = runs.map((run) => {
-    const lesson = LESSON_BY_KEY.get(run.lessonKey);
-    const world = WORLD_BY_KEY.get(run.worldKey);
-    const runAttempts = attemptsByRun.get(run.id) ?? [];
-    const latest = latestAttemptMap(runAttempts);
-    const totalActivities = lesson
-      ? lesson.activities.length
-      : new Set(runAttempts.map((attempt) => attempt.activityKey)).size;
-    const attemptedActivities = lesson
-      ? lesson.activities.filter((activity) => latest.has(activity.key)).length
-      : latest.size;
-    return {
-      run_id: run.id,
-      lesson_key: run.lessonKey,
-      world_key: run.worldKey,
-      lesson_title: lesson?.title ?? run.lessonKey,
-      world_title: world?.title ?? run.worldKey,
-      run_number: run.runNumber,
-      status: run.status,
-      content_version: run.contentVersion,
-      lesson_version: run.lessonVersion,
-      content_updated: lesson
-        ? run.lessonVersion !== lesson.version || run.contentVersion !== CONTENT_VERSION
-        : false,
-      started_at: run.startedAt.toISOString(),
-      completed_at: toIso(run.completedAt),
-      created_at: run.createdAt.toISOString(),
-      updated_at: run.updatedAt.toISOString(),
-      attempt_count: runAttempts.length,
-      completed_activities: attemptedActivities,
-      total_activities: totalActivities,
-      score: computeScoreSummary(runAttempts)
-    };
-  });
-
   return {
-    content_version: CONTENT_VERSION,
-    total: items.length,
-    runs: items
+    paths: paths.map((p) => ({
+      id: p.id,
+      target_id: p.targetId,
+      status: p.status,
+      target_role: p.targetRole,
+      experience_level: p.experienceLevel,
+      locale: p.locale,
+      summary: p.summary,
+      focus_dimensions: p.focusDimensionsJson,
+      module_count: p.modulesSnapshotJson.length,
+      created_at: p.createdAt.toISOString()
+    })),
+    recent_attempts: attempts.map((a) => ({
+      attempt_id: a.id,
+      path_id: a.pathId,
+      module_id: a.moduleId,
+      module_title: titleByPathModule.get(`${a.pathId}:${a.moduleId}`) ?? a.moduleId,
+      attempt_number: a.attemptNumber,
+      score_percentage: a.scorePercentage,
+      passed: a.passed,
+      created_at: a.createdAt.toISOString()
+    }))
   };
 }
 
-/* ------------------------------------------------------------------ */
-/* Overview for dashboard / progress                                   */
-/* ------------------------------------------------------------------ */
-
 export async function getLearningOverview(userId: string) {
-  const runs = await loadUserRuns(userId);
-  const { statesByLesson, completedKeys } = buildLessonStates(runs);
-  const lessons = LEARNING_LESSONS.map((lesson) => statesByLesson.get(lesson.key)!);
-  const completedLessons = lessons.filter((lesson) => lesson.completed).length;
-  const inProgressLessons = lessons.filter(
-    (lesson) => lesson.in_progress && !lesson.completed
-  ).length;
-  const completedWorlds = WORLDS.filter((world) =>
-    getWorldLessons(world.key).every((lesson) => statesByLesson.get(lesson.key)?.completed)
-  ).length;
-  const [continueInfo, recentActivity] = await Promise.all([
-    getContinueInfo(userId, runs, statesByLesson),
-    getRecentLearningActivity(userId, 5)
+  const [eligibility, { activePath, attempts }] = await Promise.all([
+    evaluateUserLearningPathEligibility(userId),
+    findActivePathWithAttempts(userId)
   ]);
 
+  if (!activePath) {
+    return {
+      stats: {
+        has_active_path: false,
+        eligible_for_learning_path: eligibility.eligible,
+        total_modules: 0,
+        passed_modules: 0,
+        total_attempts: 0,
+        progress_percent: 0
+      },
+      continue: null,
+      recent_activity: []
+    };
+  }
+
+  const sanitizedModules = sanitizePathModulesForClient(activePath.modulesSnapshotJson, attempts);
+  const passedModules = sanitizedModules.filter((m) => m.status === "passed").length;
+  const totalModules = sanitizedModules.length;
+  const nextModule =
+    sanitizedModules.find((m) => m.status !== "passed") ?? sanitizedModules[0] ?? null;
+
+  const titleByModuleId = new Map(sanitizedModules.map((m) => [m.module_id, m.title]));
+
   return {
-    content_version: CONTENT_VERSION,
     stats: {
-      total_worlds: WORLDS.length,
-      total_lessons: LEARNING_LESSONS.length,
-      total_activities: TOTAL_ACTIVITIES,
-      lessons_completed: completedLessons,
-      lessons_in_progress: inProgressLessons,
-      lessons_not_started:
-        LEARNING_LESSONS.length - completedLessons - inProgressLessons,
-      worlds_completed: completedWorlds,
-      progress_percent:
-        LEARNING_LESSONS.length > 0
-          ? Math.round((completedLessons / LEARNING_LESSONS.length) * 100)
-          : 0,
-      next_lesson_key: getFirstIncompleteLessonKey(completedKeys),
-      total_runs: runs.length
+      has_active_path: true,
+      eligible_for_learning_path: eligibility.eligible,
+      total_modules: totalModules,
+      passed_modules: passedModules,
+      total_attempts: attempts.length,
+      progress_percent: totalModules > 0 ? Math.round((passedModules / totalModules) * 100) : 0
     },
-    continue: continueInfo,
-    recent_activity: recentActivity
+    continue: nextModule
+      ? {
+          path_id: activePath.id,
+          module_id: nextModule.module_id,
+          module_title: nextModule.title,
+          target_dimension: nextModule.target_dimension,
+          priority: nextModule.priority,
+          status: nextModule.status
+        }
+      : null,
+    recent_activity: attempts.slice(0, 5).map((a) => ({
+      attempt_id: a.id,
+      path_id: a.pathId,
+      module_id: a.moduleId,
+      module_title: titleByModuleId.get(a.moduleId) ?? a.moduleId,
+      score_percentage: a.scorePercentage,
+      passed: a.passed,
+      created_at: a.createdAt.toISOString()
+    }))
   };
 }

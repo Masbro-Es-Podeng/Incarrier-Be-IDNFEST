@@ -9,7 +9,9 @@ import { formatProfile, getProfileView, updateOnboarding, updateProfile } from "
 
 const identityRoutes = new Hono<AppEnv>();
 
-identityRoutes.use("*", requireAuth);
+identityRoutes.use("/me", requireAuth);
+identityRoutes.use("/profile", requireAuth);
+identityRoutes.use("/onboarding", requireAuth);
 
 identityRoutes.get("/me", async (c) => {
   const user = getAuthUser(c);

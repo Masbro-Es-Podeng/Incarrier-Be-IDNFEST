@@ -10,12 +10,7 @@ import {
   interviewTurns,
   turnEvaluations
 } from "../../db/schema/interview.js";
-import {
-  learningActivityAttempts,
-  learningLessonRuns,
-  userLearningBookmarks,
-  userLessonProgress
-} from "../../db/schema/learning.js";
+import { learningPathModuleAttempts, learningPaths } from "../../db/schema/learning.js";
 import {
   userActivityDays,
   userConsents,
@@ -29,7 +24,15 @@ import { writeAuditLog } from "../../services/audit.js";
 import type { AppEnv } from "../../types/app.js";
 
 export const privacyRoutes = new Hono<AppEnv>();
-privacyRoutes.use("*", requireAuth);
+privacyRoutes.use("/privacy", requireAuth);
+privacyRoutes.use("/privacy/*", requireAuth);
+privacyRoutes.use("/account", requireAuth);
+privacyRoutes.use("/interview/sessions/:id", async (c, next) => {
+  if (c.req.method === "DELETE") {
+    return requireAuth(c, next);
+  }
+  await next();
+});
 
 privacyRoutes.get("/privacy", (c) => {
   return jsonData(c, {
@@ -64,9 +67,7 @@ privacyRoutes.get("/privacy/export", async (c) => {
     attempts,
     evaluations,
     reports,
-    bookmarks,
-    lessonProgress,
-    learningRuns,
+    paths,
     learningAttempts,
     activityDays
   ] = await Promise.all([
@@ -108,23 +109,27 @@ privacyRoutes.get("/privacy/export", async (c) => {
       .from(interviewReports)
       .where(eq(interviewReports.userId, authUser.id)),
     db
-      .select()
-      .from(userLearningBookmarks)
-      .where(eq(userLearningBookmarks.userId, authUser.id)),
+      .select({
+        id: learningPaths.id,
+        aiPathId: learningPaths.aiPathId,
+        status: learningPaths.status,
+        targetRole: learningPaths.targetRole,
+        experienceLevel: learningPaths.experienceLevel,
+        locale: learningPaths.locale,
+        summary: learningPaths.summary,
+        focusDimensionsJson: learningPaths.focusDimensionsJson,
+        estimatedTotalMinutes: learningPaths.estimatedTotalMinutes,
+        source: learningPaths.source,
+        createdAt: learningPaths.createdAt
+      })
+      .from(learningPaths)
+      .where(eq(learningPaths.userId, authUser.id))
+      .orderBy(desc(learningPaths.createdAt)),
     db
       .select()
-      .from(userLessonProgress)
-      .where(eq(userLessonProgress.userId, authUser.id)),
-    db
-      .select()
-      .from(learningLessonRuns)
-      .where(eq(learningLessonRuns.userId, authUser.id))
-      .orderBy(desc(learningLessonRuns.createdAt)),
-    db
-      .select()
-      .from(learningActivityAttempts)
-      .where(eq(learningActivityAttempts.userId, authUser.id))
-      .orderBy(asc(learningActivityAttempts.createdAt)),
+      .from(learningPathModuleAttempts)
+      .where(eq(learningPathModuleAttempts.userId, authUser.id))
+      .orderBy(asc(learningPathModuleAttempts.createdAt)),
     db
       .select()
       .from(userActivityDays)
@@ -163,10 +168,8 @@ privacyRoutes.get("/privacy/export", async (c) => {
     interview_turn_attempts: attempts,
     turn_evaluations: evaluations,
     interview_reports: reports,
-    learning_bookmarks: bookmarks,
-    lesson_progress: lessonProgress,
-    learning_lesson_runs: learningRuns,
-    learning_activity_attempts: learningAttempts,
+    learning_paths: paths,
+    learning_path_module_attempts: learningAttempts,
     activity_days: activityDays
   });
 });
