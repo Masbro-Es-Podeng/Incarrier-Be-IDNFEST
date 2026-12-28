@@ -1,6 +1,6 @@
 import { and, eq, ne } from "drizzle-orm";
 import { env } from "../../config/env.js";
-import { db, type DbClient } from "../../db/client.js";
+import { db } from "../../db/client.js";
 import {
   interviewReports,
   interviewSessions,
