@@ -21,6 +21,7 @@ import { progressRoutes } from "./modules/progress/routes.js";
 import { settingsRoutes } from "./modules/settings/routes.js";
 import { privacyRoutes } from "./modules/privacy/routes.js";
 import { adminRoutes } from "./modules/admin/routes.js";
+import { speechRoutes } from "./modules/speech/routes.js";
 import type { AppEnv } from "./types/app.js";
 
 const app = new Hono<AppEnv>();
@@ -50,7 +51,15 @@ app.use(
 );
 
 app.use("*", secureHeaders());
-app.use("/api/*", bodyLimit({ maxSize: 1024 * 1024 }));
+const defaultApiBodyLimit = bodyLimit({ maxSize: 1024 * 1024 });
+app.use("/api/*", async (c, next) => {
+  // Speech STT accepts multipart audio up to 10 MB with its own dedicated bodyLimit.
+  if (new URL(c.req.url).pathname === "/api/v1/speech/stt") {
+    await next();
+    return;
+  }
+  return defaultApiBodyLimit(c, next);
+});
 
 const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
@@ -109,6 +118,7 @@ app.route("/api/v1", learningRoutes);
 app.route("/api/v1/interview", interviewRoutes);
 app.route("/api/v1", reportRoutes);
 app.route("/api/v1", progressRoutes);
+app.route("/api/v1/speech", speechRoutes);
 app.route("/api/v1/admin", adminRoutes);
 
 app.get("/api/v1", (c) =>

@@ -1262,3 +1262,200 @@ export async function assessRealtimeWithAi(
     }
   });
 }
+
+export const aiSpeechSttResponseSchema = z.object({
+  transcript: z.string(),
+  language: z.enum(["id", "en"]),
+  provider: z.string(),
+  model: z.string(),
+  duration_seconds: z.number().nullable().optional(),
+  confidence: z.number().nullable().optional()
+});
+
+export type AiSpeechSttResponse = z.infer<typeof aiSpeechSttResponseSchema>;
+
+function resolveAiConfig(options: AiServiceClientOptions = {}) {
+  const baseUrl = (
+    options.baseUrl !== undefined ? options.baseUrl : (process.env.AI_SERVICE_BASE_URL ?? "")
+  ).trim();
+  const apiKey = (
+    options.apiKey !== undefined ? options.apiKey : (process.env.AI_SERVICE_API_KEY ?? "")
+  ).trim();
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  if (!baseUrl || !apiKey) {
+    throw new AiServiceError(
+      "AI_SERVICE_NOT_CONFIGURED",
+      !baseUrl && !apiKey
+        ? "AI_SERVICE_BASE_URL and AI_SERVICE_API_KEY are not configured."
+        : !baseUrl
+          ? "AI_SERVICE_BASE_URL is not configured."
+          : "AI_SERVICE_API_KEY is not configured.",
+      503,
+      false
+    );
+  }
+
+  return { baseUrl, apiKey, fetchImpl };
+}
+
+/**
+ * Synthesize AI text into MP3 bytes via POST /internal/ai/v1/speech/tts.
+ * Never logs text or audio bytes.
+ */
+export async function synthesizeSpeechWithAi(
+  input: { text: string; language: "id" | "en"; rate?: number },
+  metadata: { requestId: string },
+  options: AiServiceClientOptions = {}
+): Promise<{
+  audio: ArrayBuffer;
+  contentType: string;
+  provider: string | null;
+  voice: string | null;
+}> {
+  const { baseUrl, apiKey, fetchImpl } = resolveAiConfig(options);
+  const timeoutMs = options.timeoutMs ?? Math.min(env.AI_SERVICE_TIMEOUT_MS, 25_000);
+
+  let url: URL;
+  try {
+    url = new URL("/internal/ai/v1/speech/tts", baseUrl);
+  } catch {
+    throw new AiServiceError("AI_SERVICE_NOT_CONFIGURED", "AI_SERVICE_BASE_URL is not a valid URL.", 503, false);
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "audio/mpeg",
+        "X-Internal-API-Key": apiKey,
+        Authorization: `Bearer ${apiKey}`,
+        "X-Request-Id": metadata.requestId
+      },
+      body: JSON.stringify({
+        text: input.text,
+        language: input.language,
+        ...(input.rate !== undefined ? { rate: input.rate } : {})
+      }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    const isTimeout =
+      error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    throw new AiServiceError(
+      isTimeout ? "AI_SERVICE_TIMEOUT" : "AI_SERVICE_UNREACHABLE",
+      isTimeout ? "AI speech synthesis timed out." : "AI speech service is unreachable.",
+      503,
+      true
+    );
+  }
+
+  if (!response.ok) {
+    throw new AiServiceError(
+      "AI_SERVICE_HTTP_ERROR",
+      `AI speech synthesis returned HTTP ${response.status}.`,
+      response.status,
+      isTransientHttpStatus(response.status)
+    );
+  }
+
+  const audio = await response.arrayBuffer();
+  if (audio.byteLength === 0) {
+    throw new AiServiceError(
+      "AI_SERVICE_INVALID_RESPONSE",
+      "AI speech synthesis returned empty audio.",
+      502,
+      false
+    );
+  }
+
+  return {
+    audio,
+    contentType: response.headers.get("content-type") || "audio/mpeg",
+    provider: response.headers.get("x-tts-provider"),
+    voice: response.headers.get("x-tts-voice")
+  };
+}
+
+/**
+ * Transcribe user audio via POST /internal/ai/v1/speech/stt without storing audio.
+ * Never logs raw audio or transcript text.
+ */
+export async function transcribeSpeechWithAi(
+  input: { audio: Blob; filename: string; contentType: string; language: "id" | "en" },
+  metadata: { requestId: string },
+  options: AiServiceClientOptions = {}
+): Promise<AiSpeechSttResponse> {
+  const { baseUrl, apiKey, fetchImpl } = resolveAiConfig(options);
+  const timeoutMs = options.timeoutMs ?? Math.min(env.AI_SERVICE_TIMEOUT_MS, 35_000);
+
+  let url: URL;
+  try {
+    url = new URL("/internal/ai/v1/speech/stt", baseUrl);
+  } catch {
+    throw new AiServiceError("AI_SERVICE_NOT_CONFIGURED", "AI_SERVICE_BASE_URL is not a valid URL.", 503, false);
+  }
+
+  const formData = new FormData();
+  const audioBuffer = await input.audio.arrayBuffer();
+  formData.append("file", new Blob([audioBuffer], { type: input.contentType }), input.filename);
+  formData.append("language", input.language);
+
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        "X-Internal-API-Key": apiKey,
+        Authorization: `Bearer ${apiKey}`,
+        "X-Request-Id": metadata.requestId
+      },
+      body: formData,
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    const isTimeout =
+      error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    throw new AiServiceError(
+      isTimeout ? "AI_SERVICE_TIMEOUT" : "AI_SERVICE_UNREACHABLE",
+      isTimeout ? "AI speech transcription timed out." : "AI speech service is unreachable.",
+      503,
+      true
+    );
+  }
+
+  if (!response.ok) {
+    throw new AiServiceError(
+      "AI_SERVICE_HTTP_ERROR",
+      `AI speech transcription returned HTTP ${response.status}.`,
+      response.status,
+      isTransientHttpStatus(response.status)
+    );
+  }
+
+  let json: unknown;
+  try {
+    json = await response.json();
+  } catch {
+    throw new AiServiceError(
+      "AI_SERVICE_INVALID_RESPONSE",
+      "AI speech transcription returned invalid JSON.",
+      502,
+      false
+    );
+  }
+
+  const parsed = aiSpeechSttResponseSchema.safeParse(json);
+  if (!parsed.success) {
+    throw new AiServiceError(
+      "AI_SERVICE_INVALID_RESPONSE",
+      "AI speech transcription response did not match contract.",
+      502,
+      false
+    );
+  }
+
+  return parsed.data;
+}
