@@ -1,6 +1,6 @@
 # InCarrier Backend (`incarrier-be`)
 
-Backend API untuk **InCarrier / INKARIER — AI-Powered Interview Preparation Platform**, dibangun dengan Node.js 22+, TypeScript, Hono, PostgreSQL, Drizzle ORM, Better Auth, ioredis, dan Zod.
+Backend API untuk **InCarrier — AI-Powered Interview Preparation Platform**, dibangun dengan Node.js 22+, TypeScript, Hono, PostgreSQL, Drizzle ORM, Better Auth, ioredis, dan Zod.
 
 - **Link Produksi:** https://inkarier.nusagarudastudio.com/
 
@@ -18,6 +18,8 @@ Berdasarkan implementasi kode saat ini:
 - **Pengaturan, Consent, & Privasi:** Preferensi pengguna (`/api/v1/settings`), manajemen persetujuan (`/api/v1/consents`), ringkasan & ekspor data privasi, hapus sesi, dan hapus akun (`/api/v1/privacy/*`, `DELETE /api/v1/account`).
 - **Tata Kelola Admin:** Manajemen rubrik, manifest model, dan audit log untuk peran `admin`/`editor` (`/api/v1/admin/*`).
 - **Keamanan & Keandalan:** Validasi input/respons dengan Zod, CSRF Origin check untuk mutasi, secure headers, batas body 1 MB (khusus `/api/v1/speech/stt` hingga 10 MB), idempotency, structured logging, dan rate limiting terdistribusi berbasis Redis (`ioredis`) atau adapter memory untuk development/test lokal.
+
+> **Batas Tanggung Jawab:** Backend tidak membuat model AI/ML, tidak menulis prompt AI, dan tidak menghitung skor AI pengganti layanan AI/ML. Frontend menangani UI interview room, kamera/mikrofon, dan interaksi pengguna.
 
 ## Hubungan FE ↔ BE ↔ AI
 
@@ -120,6 +122,21 @@ Untuk pengujian lokal tanpa layanan FastAPI AI eksternal, jalankan mock AI serve
 npm run mock:ai
 ```
 
+### Cek Server
+
+- Liveness: `GET http://localhost:3000/health/live`
+- Readiness: `GET http://localhost:3000/health/ready` (memeriksa koneksi database, status rate limiter Redis/memory, status `/health` layanan AI, dan `EMAIL_DELIVERY`)
+- Root API v1: `GET http://localhost:3000/api/v1`
+
+### Konfigurasi Rate Limiting & Aturan Produksi (Fail-Closed)
+
+- Secara default di development/test lokal (saat `REDIS_URL` kosong), rate limiter memakai adapter in-memory (`memory`).
+- Pada `NODE_ENV=production`, `src/config/env.ts` memberlakukan validasi fail-closed:
+  - `AUTH_SECRET` wajib minimal 32 karakter dan `AUTH_BASE_URL` wajib menggunakan `https://`.
+  - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `AI_SERVICE_BASE_URL`, dan `AI_SERVICE_API_KEY` wajib terisi.
+  - `RATE_LIMIT_STORE=memory` ditolak; gunakan Redis (`REDIS_URL` dengan skema `redis://` atau `rediss://`).
+  - `TRUST_PROXY=true` hanya boleh diaktifkan di belakang reverse proxy terverifikasi agar header `X-Forwarded-For` tidak dapat dipalsukan.
+
 ## Build, Typecheck, & Test
 
 | Perintah | Fungsi |
@@ -155,6 +172,14 @@ Diambil langsung dari `src/app.ts`, `src/routes/health.ts`, dan `src/modules/*/r
 | Learning Path | `GET /api/v1/learning/path`, `POST /api/v1/learning/path/generate`, `GET /api/v1/learning/path/modules/:moduleId`, `POST /api/v1/learning/path/modules/:moduleId/attempts`, `GET /api/v1/learning/{history,progress}` |
 | Progress | `GET /api/v1/progress`, `GET /api/v1/progress/{summary,interviews,learning,activity,tracking}`, `GET /api/v1/dashboard` |
 | Admin (`admin`/`editor`) | `GET /api/v1/admin/rubrics`, `PATCH /api/v1/admin/rubrics/:version` (`admin`), `GET /api/v1/admin/model-manifests`, `GET /api/v1/admin/audit-logs` (`admin`) |
+
+## Keamanan
+
+- Identitas pengguna selalu diambil dari sesi server Better Auth (`requireAuth`), bukan dari body request; kepemilikan resource diperiksa pada setiap operasi.
+- Permintaan mutasi (`POST`, `PUT`, `PATCH`, `DELETE`) pada `/api/v1/*` diverifikasi terhadap header `Origin` yang diizinkan di `CORS_ORIGINS` (perlindungan CSRF), dilengkapi `secureHeaders()`.
+- Batas ukuran body API default adalah `1 MB`; khusus `POST /api/v1/speech/stt` memiliki batas tersendiri hingga `10 MB` untuk upload audio multipart.
+- Rate limit diterapkan secara berlapis untuk bucket `api`, `auth`, evaluasi/learning AI, serta `speech_tts` (60/window) dan `speech_stt` (30/window).
+- Seluruh input request dan respons dari layanan AI divalidasi dengan Zod. Layanan AI hanya dipanggil dari sisi server memakai `AI_SERVICE_API_KEY`.
 
 ## Dokumentasi Tambahan
 
