@@ -1,10 +1,10 @@
-# INKARIER Backend (`incarrier-be`)
+# InCarrier Backend (`incarrier-be`)
 
-Backend API untuk **INKARIER — AI-Powered Interview Preparation Platform**, dibangun dengan Node.js 22+, TypeScript, Hono, PostgreSQL, Drizzle ORM, Better Auth, dan Zod.
+Backend API untuk **InCarrier — AI-Powered Interview Preparation Platform**, dibangun dengan Node.js 22+, TypeScript, Hono, PostgreSQL, Drizzle ORM, Better Auth, dan Zod.
 
 ## Tujuan Backend
 
-Backend INKARIER menjadi pusat pengelolaan data, autentikasi, privasi, dan orkestrasi alur latihan wawancara kerja:
+Backend InCarrier menjadi pusat pengelolaan data, autentikasi, privasi, dan orkestrasi alur latihan wawancara kerja:
 - Autentikasi, otorisasi, dan manajemen akun/profil pengguna (Better Auth).
 - Penyimpanan target pekerjaan dinamis (`interview_targets`) — bebas memilih posisi apa pun, perusahaan (opsional), job description (opsional), level pengalaman, bahasa, dan jenis wawancara.
 - Pengelolaan sesi wawancara, giliran percakapan (`turns`), attempt jawaban, dan transkrip hasil review.
