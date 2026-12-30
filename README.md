@@ -39,48 +39,88 @@ Berdasarkan implementasi kode saat ini:
 
 ## Struktur Folder
 
+Struktur aktual repository saat ini:
+
 ```text
-src/
-├── app.ts                  # Inisialisasi Hono, CORS, secure headers, body limit, CSRF, rate limit, error handler, mounting routes
-├── index.ts                # Entrypoint export app
-├── server.ts               # Server HTTP Node (@hono/node-server)
-├── config/
-│   ├── auth.ts             # Konfigurasi Better Auth (Google OAuth & cookie session)
-│   └── env.ts              # Validasi environment variable dengan Zod
-├── db/
-│   ├── client.ts           # Pool koneksi PostgreSQL & instance Drizzle
-│   ├── migrate.ts          # Runner migrasi SQL Drizzle
-│   ├── migrations/         # File migrasi SQL Drizzle + folder meta/
-│   ├── schema/             # Definisi schema (auth, enums, governance, interview, learning, profile, index)
-│   └── seed/               # Script utilitas seed & promote-admin
-├── lib/                    # Utilitas internal (crypto.ts, errors.ts, http.ts, math.ts)
-├── middleware/             # auth.ts, guards.ts, rate-limit.ts, request-id.ts
-├── modules/
-│   ├── admin/              # routes.ts
-│   ├── consent/            # routes.ts
-│   ├── identity/           # routes.ts, service.ts, repository.ts, schemas.ts
-│   ├── interview/          # routes.ts, service.ts, repository.ts, schemas.ts, realtime.ts
-│   ├── interview-targets/  # routes.ts, service.ts, repository.ts, schemas.ts
-│   ├── learning/           # routes.ts, service.ts, schemas.ts
-│   ├── privacy/            # routes.ts
-│   ├── progress/           # routes.ts
-│   ├── reports/            # routes.ts, coaching.ts
-│   ├── settings/           # routes.ts
-│   └── speech/             # routes.ts (proxy TTS & STT)
-├── observability/
-│   └── logger.ts           # Structured logger
-├── routes/
-│   └── health.ts           # /health/live dan /health/ready
-├── services/               # activity.ts, ai-service.client.ts, audit.ts, evidence-verifier.ts, idempotency.ts, routing-state.ts
-└── types/
-    └── app.ts              # Tipe AppEnv Hono
-tests/
-├── app.test.ts             # Integration test utama (memerlukan PostgreSQL lokal)
-├── speech.test.ts          # Test route /api/v1/speech/*
-├── unit.test.ts            # Unit test (termasuk rate limiter Redis)
-├── mock-ai-server.ts       # Mock AI server untuk pengujian lokal
-└── mock-redis-server.ts    # Mock Redis server untuk pengujian lokal
-docs/                       # Dokumentasi arsitektur, kontrak API, keamanan, keputusan desain, dan PRD
+incarrier-be/
+├── .env.example                    # Template variabel environment
+├── .gitignore
+├── Dockerfile                      # Container build & runtime produksi
+├── README.md
+├── drizzle.config.ts               # Konfigurasi Drizzle Kit (schema & migrations)
+├── package.json
+├── package-lock.json
+├── tsconfig.json
+├── vitest.config.ts
+├── docs/
+│   ├── API_CONTRACT.md             # Kontrak API FE ↔ BE ↔ AI
+│   ├── ARCHITECTURE.md             # Arsitektur & desain sistem
+│   ├── AUTH_SECURITY.md            # Desain autentikasi & keamanan
+│   ├── DECISIONS.md                # Architecture Decision Records (ADR)
+│   └── PRD.md                      # Product Requirements Document
+├── src/
+│   ├── app.ts                      # Inisialisasi Hono, CORS, secure headers, body limit, CSRF, rate limit, error handler, mounting routes
+│   ├── index.ts                    # Entrypoint export app
+│   ├── server.ts                   # Server HTTP Node (@hono/node-server)
+│   ├── config/
+│   │   ├── auth.ts                 # Konfigurasi Better Auth (Google OAuth & cookie session)
+│   │   └── env.ts                  # Validasi environment variable dengan Zod
+│   ├── db/
+│   │   ├── client.ts               # Pool koneksi PostgreSQL & instance Drizzle
+│   │   ├── migrate.ts              # Runner migrasi SQL Drizzle
+│   │   ├── migrations/             # Migrasi SQL (0000–0005) & folder meta/ (_journal.json, snapshot)
+│   │   ├── schema/
+│   │   │   ├── auth.ts
+│   │   │   ├── enums.ts
+│   │   │   ├── governance.ts
+│   │   │   ├── index.ts
+│   │   │   ├── interview.ts
+│   │   │   ├── learning.ts
+│   │   │   └── profile.ts
+│   │   └── seed/
+│   │       ├── promote-admin.ts
+│   │       └── seed.ts
+│   ├── lib/
+│   │   ├── crypto.ts
+│   │   ├── errors.ts
+│   │   ├── http.ts
+│   │   └── math.ts
+│   ├── middleware/
+│   │   ├── auth.ts
+│   │   ├── guards.ts
+│   │   ├── rate-limit.ts
+│   │   └── request-id.ts
+│   ├── modules/
+│   │   ├── admin/                  # routes.ts
+│   │   ├── consent/                # routes.ts
+│   │   ├── identity/               # routes.ts, service.ts, repository.ts, schemas.ts
+│   │   ├── interview/              # routes.ts, service.ts, repository.ts, schemas.ts, realtime.ts
+│   │   ├── interview-targets/      # routes.ts, service.ts, repository.ts, schemas.ts
+│   │   ├── learning/               # routes.ts, service.ts, schemas.ts
+│   │   ├── privacy/                # routes.ts
+│   │   ├── progress/               # routes.ts
+│   │   ├── reports/                # routes.ts, coaching.ts
+│   │   ├── settings/               # routes.ts
+│   │   └── speech/                 # routes.ts (proxy TTS & STT)
+│   ├── observability/
+│   │   └── logger.ts               # Structured logger
+│   ├── routes/
+│   │   └── health.ts               # /health/live dan /health/ready
+│   ├── services/
+│   │   ├── activity.ts
+│   │   ├── ai-service.client.ts
+│   │   ├── audit.ts
+│   │   ├── evidence-verifier.ts
+│   │   ├── idempotency.ts
+│   │   └── routing-state.ts
+│   └── types/
+│       └── app.ts                  # Tipe AppEnv Hono
+└── tests/
+    ├── app.test.ts                 # Integration test utama (memerlukan PostgreSQL lokal)
+    ├── speech.test.ts              # Test route /api/v1/speech/*
+    ├── unit.test.ts                # Unit test (termasuk rate limiter Redis)
+    ├── mock-ai-server.ts           # Mock AI server untuk pengujian lokal
+    └── mock-redis-server.ts        # Mock Redis server untuk pengujian lokal
 ```
 
 ## Variabel Environment
