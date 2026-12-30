@@ -1,4 +1,4 @@
-# Product Requirements Document (PRD) — INKARIER
+# Product Requirements Document (PRD) — InCarrier
 
 **Versi:** 1.1  
 **Status:** Baseline produk disepakati; acceptance criteria dan kesiapan konten/AI perlu validasi sebelum production release.  
@@ -23,13 +23,13 @@ Keputusan di atas mengunci **arah produk**, bukan menyatakan seluruh kapabilitas
 
 ## 1. Product vision
 
-**INKARIER membantu pencari kerja mempersiapkan wawancara kerja dengan cara berlatih pada konteks posisi yang dituju, menerima evaluasi jawaban yang dapat dijelaskan melalui bukti, memperbaiki kelemahan tertentu, dan mengukur perubahan pada simulasi berikutnya.**
+**InCarrier membantu pencari kerja mempersiapkan wawancara kerja dengan cara berlatih pada konteks posisi yang dituju, menerima evaluasi jawaban yang dapat dijelaskan melalui bukti, memperbaiki kelemahan tertentu, dan mengukur perubahan pada simulasi berikutnya.**
 
-INKARIER berfokus pada kualitas persiapan interview. Produk tidak menjanjikan kelulusan seleksi atau penerimaan kerja. Skor AI adalah hasil latihan berdasarkan pertanyaan, transkrip, dan rubric tertentu; skor bukan prediksi keputusan recruiter.
+InCarrier berfokus pada kualitas persiapan interview. Produk tidak menjanjikan kelulusan seleksi atau penerimaan kerja. Skor AI adalah hasil latihan berdasarkan pertanyaan, transkrip, dan rubric tertentu; skor bukan prediksi keputusan recruiter.
 
 ### 1.1 Product promise
 
-Setelah menggunakan INKARIER, pengguna seharusnya dapat menjawab empat pertanyaan:
+Setelah menggunakan InCarrier, pengguna seharusnya dapat menjawab empat pertanyaan:
 
 1. Apakah saya sudah berlatih untuk posisi yang tepat?
 2. Bagian mana dari jawaban saya yang sudah kuat atau masih kurang?
@@ -64,7 +64,7 @@ Siklus ini lebih bermakna daripada jumlah akun, klik, prompt AI, lesson yang dib
 
 Pencari kerja sering berlatih interview melalui daftar pertanyaan, video tips, atau chatbot generik. Mereka sulit mengetahui apakah jawaban benar-benar relevan dengan posisi yang dituju, bukti apa yang kurang, dan cara memperbaikinya secara terstruktur.
 
-INKARIER perlu menghubungkan aktivitas yang selama ini terpisah:
+InCarrier perlu menghubungkan aktivitas yang selama ini terpisah:
 
 **Target pekerjaan → Simulasi interview → Laporan berbukti → Learning Path personal → Latihan perbaikan → Simulasi ulang.**
 
@@ -176,7 +176,7 @@ PUBLIC
 ├── /                         Landing
 ├── /fitur                    Penjelasan manfaat dan cara kerja
 ├── /panduan                  Panduan menjawab interview
-├── /tentang                  Tentang INKARIER
+├── /tentang                  Tentang InCarrier
 └── /bantuan                  FAQ publik
 
 AUTH

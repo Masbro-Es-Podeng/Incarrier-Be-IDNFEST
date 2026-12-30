@@ -1,4 +1,4 @@
-# Architecture Decision Records (ADR) — INKARIER
+# Architecture Decision Records (ADR) — InCarrier
 
 Dokumen ini mengunci keputusan awal agar agent tidak mengambil keputusan berbeda-beda pada setiap sesi vibe coding. Keputusan dapat berubah melalui diskusi, bukan diam-diam lewat implementasi.
 
@@ -64,7 +64,7 @@ Dokumen ini mengunci keputusan awal agar agent tidak mengambil keputusan berbeda
 ## ADR-010 — Product scope: interview preparation only
 
 **Status:** Accepted by product owner (baseline 2026-12-25).  
-**Decision:** INKARIER berfokus pada persiapan interview: target → simulasi → report → personal path → practice → re-interview. Psikotes, job board, career matching, dan tes seleksi umum bukan core scope.  
+**Decision:** InCarrier berfokus pada persiapan interview: target → simulasi → report → personal path → practice → re-interview. Psikotes, job board, career matching, dan tes seleksi umum bukan core scope.  
 **Reason:** Menyatukan fitur AI yang sudah ada ke satu masalah pengguna dan menghindari produk menjadi LMS/job portal generik.
 
 ## ADR-011 — Personal Learning Path only
@@ -104,7 +104,7 @@ Dokumen ini mengunci keputusan awal agar agent tidak mengambil keputusan berbeda
    - **Progress & Reports**: 100% dihitung dari data persisten milik pengguna.
    - **AI Failure Semantics**: Tampilkan error state / retry (`502`/`503`); dilarang mengembalikan pertanyaan statis, modul contoh, narasi fallback statis yang menyamar sebagai hasil AI, atau skor palsu.
 5. **Batas Pelestarian**: Pertahankan technical rubric (`rubric_star_v1.json`), prompt templates, pipeline AI (extractor, quote validator, scorer, evaluator, coaching, learning path generator/grader, realtime assessor), Better Auth, user-owned data, dan isolated test/benchmark fixtures (tidak boleh masuk runtime/production).  
-**Reason:** Memastikan produk INKARIER 100% digerakkan oleh konteks pengguna aktual dan AI service sesuai visi produk, tanpa jalur fallback statis tersembunyi.
+**Reason:** Memastikan produk InCarrier 100% digerakkan oleh konteks pengguna aktual dan AI service sesuai visi produk, tanpa jalur fallback statis tersembunyi.
 
 ## ADR-016 — Execution-Sequence Override: Post-MVP Batch 6 (`T-11`..`T-16`) Before Phase 6 & Phase 7
 
